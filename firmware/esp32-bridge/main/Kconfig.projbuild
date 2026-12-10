@@ -1,0 +1,655 @@
+# Central configuration of the ESP32 Bluetooth Classic Bridge.
+# Every project option lives here; main/app_config.c maps them to typed config structs.
+# Credentials (Wi-Fi password, access token) default to empty strings and are set locally with
+# menuconfig - they end up in sdkconfig, which is git-ignored.
+
+menu "ESP32 Bluetooth Bridge"
+
+    choice BRIDGE_APP_MODE
+        prompt "Application mode"
+        default BRIDGE_APP_MODE_BRIDGE
+        help
+            Bridge: RFCOMM <-> Host bridge (Bridge Protocol v1, docs/BRIDGE_PROTOCOL.md). The
+            product carrier towards the Host is Bluetooth LE (BRIDGE_BLE_ENABLE); the TCP carrier
+            over Wi-Fi (BRIDGE_TCP_ENABLE) is an optional development / testing carrier.
+            Standalone RFCOMM echo test: brings up Wi-Fi and Bluetooth without the bridge core,
+            accepts RFCOMM connections and echoes every received byte back (for testing the
+            Bluetooth side against BlueZ or a phone serial terminal).
+
+        config BRIDGE_APP_MODE_BRIDGE
+            bool "Bridge (RFCOMM <-> Host over BLE, optionally TCP)"
+        config BRIDGE_APP_MODE_ECHO_TEST
+            bool "Standalone RFCOMM echo test"
+    endchoice
+
+    menu "Bluetooth"
+
+        config BRIDGE_BT_NAME
+            string "Bluetooth device name"
+            default "ESP32 Bridge"
+            help
+                Local name (max 64 bytes, UTF-8). "00:00:00:00:00:00" inside the name is replaced
+                by the Bluetooth address. Also used as Bridge name and mDNS instance name.
+
+        config BRIDGE_BT_CLASS_OF_DEVICE
+            hex "Class of Device"
+            default 0x000420
+            range 0x0 0xFFFFFF
+            help
+                Default 0x000420 = major class Audio/Video, minor class Car audio, no service class
+                bits. UNVERIFIED ASSUMPTION: the CoD an iPhone expects from a wireless CarPlay
+                accessory is not documented in the reference projects.
+
+        choice BRIDGE_BT_IO_CAP
+            prompt "SSP IO capability"
+            default BRIDGE_BT_IO_CAP_DISPLAY_YES_NO
+            help
+                IO capability announced during Secure Simple Pairing. With DisplayYesNo a peer
+                with a display shows a 6-digit number that is forwarded to the Host for
+                comparison (or confirmed automatically, see the pairing options).
+                Keyboard capabilities are not offered (no way to enter a passkey).
+
+            config BRIDGE_BT_IO_CAP_DISPLAY_YES_NO
+                bool "DisplayYesNo"
+            config BRIDGE_BT_IO_CAP_DISPLAY_ONLY
+                bool "DisplayOnly"
+            config BRIDGE_BT_IO_CAP_NO_INPUT_NO_OUTPUT
+                bool "NoInputNoOutput (Just Works only)"
+        endchoice
+
+        config BRIDGE_BT_REQUIRE_MITM
+            bool "Require MITM-protected pairing for RFCOMM (security level 3)"
+            default n
+            depends on !BRIDGE_BT_IO_CAP_NO_INPUT_NO_OUTPUT
+            help
+                Default: security level 2 (Secure Simple Pairing with any association model,
+                link authenticated and encrypted). Level 3 additionally rejects Just Works keys.
+
+        config BRIDGE_BT_CONNECTABLE_AT_BOOT
+            bool "Connectable (page scan) at boot"
+            default y
+
+        choice BRIDGE_PAIRING_AT_BOOT
+            prompt "Pairing mode at boot"
+            default BRIDGE_PAIRING_AT_BOOT_IF_NO_BONDS
+            help
+                Pairing mode = discoverable + pairing with unbonded devices allowed.
+
+            config BRIDGE_PAIRING_AT_BOOT_NEVER
+                bool "Never"
+            config BRIDGE_PAIRING_AT_BOOT_IF_NO_BONDS
+                bool "Only if no device is bonded"
+            config BRIDGE_PAIRING_AT_BOOT_ALWAYS
+                bool "Always"
+        endchoice
+
+        config BRIDGE_PAIRING_DURATION_S
+            int "Pairing mode duration at boot (s, 0 = until turned off)"
+            default 300
+            range 0 3600
+
+        config BRIDGE_PAIRING_AUTO_ACCEPT_NO_HOST
+            bool "Without a Host, confirm pairing automatically while pairing mode is on"
+            default y
+            help
+                Policy when no Host session can confirm a pairing request (and always in the
+                standalone echo test). When disabled such requests are rejected.
+                Bridge mode: only consulted while the Host has turned HOST_CONFIRMS on; y = accept
+                while pairing mode is on (or for the target of a Host-initiated connect), n = reject.
+
+        config BRIDGE_RFCOMM_INITIAL_CREDITS
+            int "RFCOMM initial credits"
+            default 4
+            range 1 32
+            help
+                Credits granted to the peer when an RFCOMM channel is created. Each credit allows
+                one frame of up to MTU bytes; the receiver must be able to buffer all of them.
+                Bridge mode checks at start-up that
+                credits x (max frame size + frame headers) <= B2H queue - B2H event reserve.
+                The frame header cost is 8 bytes, so the constraint is
+                credits x (8 + max frame size) <= B2H queue - B2H event reserve; otherwise the
+                bridge is rejected at start-up (the options are named in the log).
+
+        config BRIDGE_RFCOMM_MAX_FRAME_SIZE
+            int "RFCOMM maximum frame size for incoming channels"
+            default 1012
+            range 23 1012
+            help
+                Upper bound of the RFCOMM MTU offered to peers. 1012 is the largest frame that
+                fits one 3-DH5 baseband packet with the BTstack configuration of this project
+                (HCI_ACL_PAYLOAD_SIZE 1021). Outgoing channels are limited by the same 1012.
+
+        config BRIDGE_BT_ACL_ALLOW_5SLOT
+            bool "ACL: allow 5-slot packets (DM5, DH5, 2-DH5, 3-DH5) - diagnostic"
+            default y
+            help
+                Diagnostic knob for a link stall seen on hardware, only with one RTL8761B USB
+                adapter as the peer (docs/FIRMWARE_ARCHITECTURE.md section 10.1): frames with more
+                than 358 data bytes sent by the ESP32 were never acknowledged; the link wedged and the
+                ACL dropped with reason 0x22 after 30-50 s. It was not observed with an iPhone
+                (60 KB echoed byte-exact with the 358-byte limit; full-length frames to the iPhone
+                are untested). The cause is not identified. This switch and
+                BRIDGE_BT_ACL_ALLOW_3MBPS are diagnostic only and have not been tried on hardware.
+                When this or BRIDGE_BT_ACL_ALLOW_3MBPS is off, HCI Change Connection Packet Type
+                is sent after every ACL connection (incoming and outgoing); the mask and the
+                result are logged (tag bt_gap). DM1/DH1/DM3/DH3 and 2-DH1/2-DH3 always stay
+                allowed. With both on (default) nothing is sent: controller default.
+                A/B test: 5-slot off -> largest packet 3-DH3 (552 bytes); 3 Mb/s off -> largest
+                2-DH5 (679 bytes); both off -> largest 2-DH3 (367 bytes).
+                Not yet tried on hardware; see docs/FIRMWARE_ARCHITECTURE.md section 10.1.
+
+        config BRIDGE_BT_ACL_ALLOW_3MBPS
+            bool "ACL: allow 3 Mb/s EDR packets (3-DH1, 3-DH3, 3-DH5) - diagnostic"
+            default y
+            help
+                Diagnostic knob, see BRIDGE_BT_ACL_ALLOW_5SLOT for the symptom (seen only with one
+                RTL8761B USB adapter as the peer, not with an iPhone; cause not identified; this
+                switch has not been tried on hardware) and how the restriction is applied.
+                Off: 3-DH1, 3-DH3 and 3-DH5 are excluded on every ACL link; 2 Mb/s and basic
+                rate packets stay allowed. Not yet tried on hardware; see
+                docs/FIRMWARE_ARCHITECTURE.md section 10.1.
+
+        config BRIDGE_PAGE_CLOCK_OFFSET_CACHE
+            bool "Outgoing connect: page a known peer with its cached clock offset (experimental)"
+            default n
+            help
+                BTstack pages without clock offset and with page scan repetition mode R0 ("blind"
+                page; Host-observed connect times to an iPhone were 2-14 s, one about 16 s followed by
+                page timeout 0x04). With this option the clock offset of every
+                ACL (either direction) is read after Connection Complete and again when an RFCOMM
+                session opens, and kept in a 4-entry RAM cache (cleared when the controller
+                restarts: its native clock restarts too). An outgoing connect to a peer with a
+                cached offset then sends HCI Create Connection itself with that offset and the
+                peer's page scan repetition mode (R2 assumed when unknown), before the SDP query.
+                If the controller rejects it, the connect falls back to BTstack's page. Each
+                outgoing connect logs its timing (tag bt_rfcomm, "connect timing: ...").
+                Off by default: the mechanism works on hardware, but a 10-connect A/B run against
+                an iPhone showed no benefit - connects 2-8 (screen on or just locked)
+                took 0.2-1.2 s with either kind of page; the first connect after boot (blind)
+                took 3.0 s; after the phone had been locked and idle both were slow (blind
+                10.9 s, cached 6.0 s, one sample each). The long pages presumably follow the
+                phone's state rather than the page parameters (inference). Still unverified: the
+                sign convention of offsets read while the ESP32 is peripheral of the ACL (never
+                occurred in the test).
+                The per-connect timing log is independent of this option and always on.
+
+        config BRIDGE_PAGE_CLOCK_OFFSET_MAX_AGE_S
+            int "Maximum age of a cached clock offset (s)"
+            depends on BRIDGE_PAGE_CLOCK_OFFSET_CACHE
+            default 86400
+            range 60 604800
+            help
+                Older offsets are not used. The pager tolerates an error of the peer's clock
+                estimate of about -10 s .. +9 s; with crystal drift of up to 40 ppm (both sides)
+                that is reached after about 60 h, with a peer on a low-power clock (up to 250
+                ppm) after about 9 h. A stale or wrong offset does not prevent the connection, but
+                it makes the page about 1.3-2.5 s slower than BTstack's blind page (a miss of the
+                first page train costs 2.56 s with R2). Default 24 h.
+
+        config BRIDGE_PAGE_AB_TEST
+            bool "Measurement: alternate cached and blind page on successive connects"
+            depends on BRIDGE_PAGE_CLOCK_OFFSET_CACHE
+            default n
+            help
+                For measuring the benefit of BRIDGE_PAGE_CLOCK_OFFSET_CACHE: successive outgoing
+                connects to the same peer alternate between a page with the cached offset and
+                BTstack's blind page (only while an offset is cached). Each connect logs which was
+                used ("A/B test: CACHED page" / "A/B test: BLIND page") and the timing summary.
+
+    endmenu
+
+    menu "Bluetooth profiles"
+
+        config BRIDGE_PROFILE_TEST_ENABLE
+            bool "Generic RFCOMM Test Profile (vendor UUID + SerialPort 0x1101)"
+            default y
+            help
+                SDP record with a vendor 128-bit service class and SerialPort (0x1101), so BlueZ
+                (sdptool, rfcomm) and phone serial-terminal apps find and open it.
+
+        config BRIDGE_PROFILE_TEST_CHANNEL
+            int "Test profile: RFCOMM channel"
+            default 1
+            range 1 30
+            depends on BRIDGE_PROFILE_TEST_ENABLE
+
+        config BRIDGE_PROFILE_TEST_UUID
+            string "Test profile: service class UUID128"
+            default "6e0f1c2a-8b3d-4c5e-9a71-2f4b6d8e0a13"
+            depends on BRIDGE_PROFILE_TEST_ENABLE
+            help
+                Vendor test UUID of this project (random version-4 UUID).
+
+        config BRIDGE_PROFILE_TEST_NAME
+            string "Test profile: service name"
+            default "ESP32 Bridge Serial"
+            depends on BRIDGE_PROFILE_TEST_ENABLE
+
+        config BRIDGE_PROFILE_ACCESSORY_ENABLE
+            bool "Configurable Accessory Profile (UNVERIFIED iAP2 assumption)"
+            default n
+            help
+                SDP record intended for an iPhone connecting to the accessory over iAP2. All
+                values (and the attribute table in components/bluetooth/src/bt_profiles.c) are
+                unverified assumptions. Not needed when the bridge connects out to the phone's
+                own iAP2 service (RFCOMM_CONNECT with SDP lookup).
+
+        config BRIDGE_PROFILE_ACCESSORY_CHANNEL
+            int "Accessory profile: RFCOMM channel"
+            default 2
+            range 1 30
+            depends on BRIDGE_PROFILE_ACCESSORY_ENABLE
+
+        config BRIDGE_PROFILE_ACCESSORY_UUID
+            string "Accessory profile: service class UUID128"
+            default "00000000-deca-fade-deca-deafdecacaff"
+            depends on BRIDGE_PROFILE_ACCESSORY_ENABLE
+
+        config BRIDGE_PROFILE_ACCESSORY_NAME
+            string "Accessory profile: service name"
+            default "Wireless iAP"
+            depends on BRIDGE_PROFILE_ACCESSORY_ENABLE
+
+    endmenu
+
+    menu "Bluetooth LE carrier"
+
+        config BRIDGE_BLE_ENABLE
+            bool "Offer the Bridge Protocol over Bluetooth LE (L2CAP channel)"
+            default y
+            depends on !BRIDGE_AUTH_DISABLE
+            help
+                This is the product carrier towards the Host. docs/BRIDGE_PROTOCOL.md section 14:
+                the bridge advertises a BLE service, publishes the PSM in a read-only GATT
+                characteristic and accepts one LE credit-based L2CAP channel carrying the Bridge
+                Protocol byte stream (no LE pairing). Off: BTstack is built without LE
+                credit-based channels and nothing LE is advertised.
+                Verified on hardware end to end with an iPadOS Host App (Host pairing, session
+                encryption, CarPlay bootstrap) on builds that also ran Wi-Fi. BLE-only default
+                builds have served many iPadOS Host App sessions, CarPlay bootstraps included. Host
+                sessions over BLE use the same access token as the optional TCP carrier and need no Wi-Fi.
+
+                Not available while Host authentication is disabled (BRIDGE_AUTH_DISABLE): the
+                BLE carrier never runs without authentication (docs/BRIDGE_PROTOCOL.md 14.5).
+                The firmware enforces this at run time as well.
+
+        config BRIDGE_BLE_PSM
+            hex "LE_PSM of the L2CAP channel"
+            default 0x0081
+            range 0x0080 0x00FF
+            depends on BRIDGE_BLE_ENABLE
+            help
+                Dynamic LE_PSM range. Published in the GATT characteristic; Hosts read it from
+                there (they must not hard-code it).
+
+        config BRIDGE_BLE_NO_CHANNEL_TIMEOUT_S
+            int "Seconds to wait for the L2CAP channel after the LE link comes up"
+            default 10
+            range 5 300
+            depends on BRIDGE_BLE_ENABLE
+            help
+                The protocol specification (docs/BRIDGE_PROTOCOL.md section 14.4) says 10 s.
+                Raise only for manual debugging with a generic BLE app (which does not open
+                the channel); leave at 10 otherwise.
+
+    endmenu
+
+    menu "Wi-Fi / TCP carrier (development)"
+
+        config BRIDGE_TCP_ENABLE
+            bool "TCP carrier over Wi-Fi (development / testing)"
+            default n
+            help
+                The product carrier towards the Host is Bluetooth LE (BRIDGE_BLE_ENABLE). This
+                option additionally starts the Wi-Fi station, the TCP server (BRIDGE_TCP_PORT) and
+                optionally mDNS, for tools such as tools/host_test.py that cannot use BLE. It needs
+                an SSID below; without one the firmware logs an error and runs without TCP.
+                Wi-Fi shares the 2.4 GHz radio with Bluetooth (software coexistence), which costs
+                Bluetooth throughput and RAM.
+                Off: no Wi-Fi driver, network interface or mDNS is initialised.
+                Existing configurations: off until enabled, even if an SSID is already stored in
+                sdkconfig.
+                Only the options of this menu and BRIDGE_TCP_PORT depend on this option. The other
+                options of "Bridge / Host session" (access token, authentication, session
+                encryption, buffers, timeouts) apply to BLE sessions as well.
+
+        config BRIDGE_WIFI_SSID
+            string "SSID"
+            default ""
+            help
+                Only used with BRIDGE_TCP_ENABLE (and by the echo-test application mode, which
+                starts Wi-Fi whenever an SSID is set). Empty: Wi-Fi stays off. Set locally (sdkconfig is
+                not committed).
+
+        config BRIDGE_WIFI_PASSWORD
+            string "Password"
+            default ""
+            help
+                Only used with BRIDGE_TCP_ENABLE (and by the echo-test application mode, which
+                starts Wi-Fi whenever an SSID is set). Empty: open network. Set locally (sdkconfig is
+                not committed). Never stored in NVS.
+
+        config BRIDGE_WIFI_RECONNECT_MIN_MS
+            int "Reconnect back-off: first delay (ms)"
+            default 500
+            range 100 60000
+            help
+                Only used with BRIDGE_TCP_ENABLE.
+
+        config BRIDGE_WIFI_RECONNECT_MAX_MS
+            int "Reconnect back-off: maximum delay (ms)"
+            default 30000
+            range 1000 600000
+            help
+                Only used with BRIDGE_TCP_ENABLE.
+
+        config BRIDGE_MDNS_ENABLE
+            bool "Advertise the bridge via mDNS (_espbt-bridge._tcp)"
+            default y if BRIDGE_TCP_ENABLE
+            default n
+            help
+                Only used with BRIDGE_TCP_ENABLE. Uses the espressif/mdns managed component
+                (downloaded by the ESP-IDF component manager on the first build with this option
+                on). TXT records: proto=1, name=<Bluetooth name>, and with Host pairing pair=0|1
+                (pairing window open).
+                Deliberately no "depends on BRIDGE_TCP_ENABLE": the component manager rule in
+                components/network/idf_component.yml needs this symbol to exist in every
+                configuration. A configuration that already stores y keeps it (the component is
+                then linked but never started while the TCP carrier is off).
+
+    endmenu
+
+    menu "Bridge / Host session"
+
+        config BRIDGE_TCP_PORT
+            int "TCP port"
+            default 7654
+            range 1 65535
+            help
+                Only used with BRIDGE_TCP_ENABLE.
+
+        config BRIDGE_ACCESS_TOKEN
+            string "Access token (PSK)"
+            default ""
+            help
+                Pre-shared key for Host authentication (max 128 bytes). Empty: a random token is
+                generated on first boot in bridge mode, stored in NVS and printed on the serial log
+                (tag "token") when generated and, with BRIDGE_TOKEN_LOG_AT_BOOT (default y),
+                again at every boot. A configured token must be at least 16 characters; a
+                shorter one is rejected and no Host carrier (BLE or TCP) starts. If no token can be
+                obtained no Host carrier (BLE or TCP) starts.
+
+                A token configured here turns Host pairing (BRIDGE_PAIRING_ENABLE) OFF at run
+                time: it lives in the firmware image and cannot be replaced by a pairing or by the
+                long press of the pairing button. Leave it empty to use pairing.
+
+        config BRIDGE_TOKEN_LOG_AT_BOOT
+            bool "Log the stored access token at every boot"
+            default y
+            help
+                Logs the access token on the serial console (WARN, tag "token") at every boot
+                when it comes from NVS (auto-generated, or obtained by a Host pairing), so it can
+                be read after flashing
+                without having had the serial port open during the first boot. Disable it on
+                devices whose serial console is exposed to people who must not learn the
+                token. A token configured through Kconfig is never logged. A token that is
+                newly generated is always logged once, regardless of this option (otherwise a
+                first boot with the option off would leave the token unknowable).
+
+        config BRIDGE_AUTH_DISABLE
+            bool "INSECURE: disable Host authentication (development only)"
+            default n
+            help
+                TCP only: turning this on also turns the Bluetooth LE carrier
+                (BRIDGE_BLE_ENABLE) off, which never runs without authentication. With the TCP carrier
+                off this leaves no Host carrier at all (BLE never runs without authentication).
+
+        config BRIDGE_ENCRYPTION_ENABLE
+            bool "Session encryption (ChaCha20-Poly1305)"
+            default y
+            depends on !BRIDGE_AUTH_DISABLE
+            select MBEDTLS_CHACHA20_C
+            select MBEDTLS_POLY1305_C
+            select MBEDTLS_CHACHAPOLY_C
+            help
+                docs/BRIDGE_PROTOCOL.md 4.6: a session is encrypted and authenticated per frame
+                (ChaCha20-Poly1305, key derived from the access token and the handshake nonces) when
+                the Host asks for it in its HELLO. Used only when the Host requests it; Hosts that
+                do not are served in plain as before (unless BRIDGE_ENCRYPTION_REQUIRED). Needs
+                Host authentication (the token is the key material). Costs about 0.5 KiB of stack
+                per frame operation and some CPU per frame.
+
+        config BRIDGE_ENCRYPTION_REQUIRED
+            bool "Refuse Hosts that do not request session encryption"
+            default n
+            depends on BRIDGE_ENCRYPTION_ENABLE
+            help
+                A HELLO without the encryption request is answered with ERROR(ENCRYPTION_REQUIRED)
+                and closed. WARNING: Hosts without encryption support (older App versions,
+                tools/host_test.py --encryption off) can then no longer connect. If the ChaCha20-
+                Poly1305 self-test fails at boot, no Host service is started at all (fail closed).
+
+        config BRIDGE_B2H_BUFFER_SIZE
+            int "Bridge -> Host frame queue (bytes)"
+            default 8192
+            range 4096 65535
+            help
+                At most 65535: the Bridge Protocol status reports buffer sizes as 16-bit values.
+
+        config BRIDGE_B2H_EVENT_RESERVE
+            int "Bridge -> Host space reserved for events (bytes)"
+            default 1024
+            range 400 8192
+            help
+                Part of the B2H queue that RFCOMM data may not use. At least 400 bytes: one status
+                response with the longest name plus a few events.
+
+        config BRIDGE_H2B_BUFFER_SIZE
+            int "Host -> Bridge data ring (bytes)"
+            default 8192
+            range 2048 65535
+            help
+                At most 65535: the Bridge Protocol status reports buffer sizes as 16-bit values.
+
+        config BRIDGE_RFCOMM_TX_MAX_CHUNK
+            int "Largest RFCOMM frame the bridge sends (bytes, 0 = up to the MTU)"
+            default 358
+            range 0 1012
+            help
+                Bridge mode: Host -> phone data is sent in RFCOMM frames of at most
+                min(negotiated MTU, this value) data bytes.
+                Conservative default. Observed only with one RTL8761B USB adapter as the peer
+                (docs/FIRMWARE_ARCHITECTURE.md section 10.1): frames with more than 358 data
+                bytes were never acknowledged; the link wedged until the ACL dropped. Not observed with an
+                iPhone (60 KB echoed byte-exact with this 358-byte limit; full-length frames to
+                the iPhone are untested). Cause not identified (see BRIDGE_BT_ACL_ALLOW_5SLOT).
+                The echo-test application mode does not apply this limit.
+                0 disables the limit (frames up to the negotiated MTU). Values 1..22 are below
+                the RFCOMM minimum frame size and are rejected at start-up.
+                Only the bridge -> phone direction is affected: frames received from the phone,
+                RFCOMM credits and the MTU reported to the Host are unchanged.
+
+        config BRIDGE_IDLE_TIMEOUT_S
+            int "Host idle timeout (s, 0 = off)"
+            default 15
+            range 0 3600
+
+        config BRIDGE_HANDSHAKE_TIMEOUT_S
+            int "Handshake timeout (s)"
+            default 5
+            range 1 60
+
+        config BRIDGE_HOST_WRITE_STALL_TIMEOUT_S
+            int "Host write stall timeout (s)"
+            default 10
+            range 1 600
+
+        config BRIDGE_TX_STALL_TIMEOUT_S
+            int "RFCOMM transmit stall timeout (s)"
+            default 10
+            range 1 600 if BRIDGE_IDLE_TIMEOUT_S = 0
+            range 1 BRIDGE_IDLE_TIMEOUT_S
+            help
+                The RFCOMM session is closed (TX_STALL) when the bridge has stopped reading from
+                the Host because the Host -> Bridge ring is full and no byte could be sent over
+                RFCOMM for this long. Must be LESS than the Host idle timeout (unless that is 0):
+                while reads are paused the Host's PINGs cannot arrive. menuconfig only enforces
+                "<= idle timeout"; an equal value is rejected by the bridge core, so at start-up
+                it is reduced to idle timeout - 1 ms with a warning.
+
+        config BRIDGE_CONNECT_TIMEOUT_S
+            int "Outgoing RFCOMM connection guard timeout (s)"
+            default 30
+            range 5 300
+
+        config BRIDGE_PAIRING_REPLY_TIMEOUT_S
+            int "Host pairing confirmation timeout (s)"
+            default 25
+            range 5 120
+
+    endmenu
+
+    menu "Host pairing (automatic access token)"
+
+        config BRIDGE_PAIRING_ENABLE
+            bool "Let a Host obtain the access token by pairing"
+            default y
+            depends on BRIDGE_APP_MODE_BRIDGE && !BRIDGE_AUTH_DISABLE
+            help
+                docs/BRIDGE_PROTOCOL.md 4.5: while the bridge's pairing window is open a Host can
+                run an X25519 key exchange in the handshake and both sides keep the derived token
+                (64 hex characters, stored in NVS in place of the previous token). Not to be
+                confused with Bluetooth pairing of the phone (the BRIDGE_PAIRING_* options in the
+                Bluetooth menu).
+                The window opens with a short press of the pairing button, and at boot on a
+                bridge that is not bound (no Host has authenticated with the stored token since it
+                was generated or since the binding was last cleared). A long press clears the
+                binding: new random token, window open, the Host on line is disconnected.
+                Needs Host authentication. Off at run time when BRIDGE_ACCESS_TOKEN is set (a
+                configured token cannot be replaced). Off: the firmware behaves exactly as without
+                the feature (HELLO_ACK without pairing flags, no mDNS "pair", 10-byte BLE value).
+
+        config BRIDGE_PAIR_WINDOW_S
+            int "Pairing window opened by a short button press (s)"
+            default 60
+            range 10 600
+            depends on BRIDGE_PAIRING_ENABLE
+
+        config BRIDGE_PAIR_AUTO_OPEN_S
+            int "Pairing window of an unbound bridge at boot and after clearing (s, 0 = never at boot)"
+            default 300
+            range 0 3600
+            depends on BRIDGE_PAIRING_ENABLE
+            help
+                Opened at every boot while the bridge is not bound. Anyone in range can pair during
+                that time. This boot-time window closes early as soon as a Host authenticates (the
+                bridge becomes bound); windows opened by the button do not. The long press (clear
+                binding) also opens the window for this long (for BRIDGE_PAIR_WINDOW_S if this is
+                0).
+
+        config BRIDGE_PAIR_LONG_PRESS_S
+            int "Hold time of the pairing button that clears the binding (s)"
+            default 5
+            range 2 30
+            depends on BRIDGE_PAIRING_ENABLE
+            help
+                The long press acts on RELEASE, and only if the button was held for at least this
+                long and less than three times this long (default: released after 5 to 15 s). A
+                longer hold is ignored (logged); a hold that ends in a reset never acts. Shorter
+                holds are the short press (open the window). With an LED (BRIDGE_PAIR_LED_GPIO)
+                the LED is on while a release would clear the binding and goes off once the
+                hold passes the limit.
+                Why: the default button is GPIO0 = BOOT, which is held for many seconds to flash
+                the board while the old firmware is still running. Such a hold either ends in the
+                reset into the bootloader (never released as far as the firmware can see) or
+                lasts longer than the limit, so flashing does not clear the binding.
+
+        config BRIDGE_PAIR_BUTTON_GPIO
+            int "Pairing button GPIO (-1 = none)"
+            default 0
+            range -1 39
+            depends on BRIDGE_PAIRING_ENABLE
+            help
+                Active low; the internal pull-up is enabled, except on GPIO 34-39, which are
+                input-only and have none: an external pull-up is required there (a warning is
+                logged). Default 0 = the BOOT button of common ESP32 dev boards. GPIO0 is a
+                strapping pin; it is only read as an input after boot, which is safe. Every
+                action happens on release: shorter than BRIDGE_PAIR_LONG_PRESS_S opens the
+                window, between it and three times it clears the binding, longer does nothing.
+                This window exists because BOOT is also held for many seconds while flashing the
+                board: that hold ends in a reset or exceeds the limit, so it never clears the
+                binding. A button already pressed at boot (or a pin held low by a flashing setup),
+                or pressed before the bridge has finished starting, is ignored until released.
+                Caution: a serial terminal that asserts DTR without RTS pulls GPIO0 low through
+                the auto-reset circuit of most dev boards; if it releases the line again after
+                5 to 15 s (default hold window) that counts as a long press.
+                Refused: GPIO 6-11 (SPI flash) and GPIO 1 / 3 (UART0, the serial console).
+
+        config BRIDGE_PAIR_LED_GPIO
+            int "Pairing indicator LED GPIO (-1 = none)"
+            default -1
+            range -1 33
+            depends on BRIDGE_PAIRING_ENABLE
+            help
+                Blinks while the pairing window is open; on for 1.5 s after a successful pairing;
+                three short flashes after the binding was cleared; while the button is held: on
+                once a release would clear the binding, off again once the hold is too long.
+                Many dev boards have an LED on GPIO 2 (active high). Must differ from the button
+                GPIO. Refused: GPIO 1 / 3 (UART0, the serial console), 6-11 (SPI flash); GPIO
+                34-39 are input-only and outside the range.
+
+        config BRIDGE_PAIR_LED_ACTIVE_LOW
+            bool "Pairing LED is active low"
+            default n
+            depends on BRIDGE_PAIRING_ENABLE
+
+    endmenu
+
+    menu "Logging and diagnostics"
+
+        config BRIDGE_LOG_LEVEL_BT
+            int "Log level: Bluetooth (bt_ctrl, bt_gap, bt_bond, bt_sdp, bt_rfcomm, bt_le)"
+            default 3
+            range 0 5
+            help
+                0 none, 1 error, 2 warning, 3 info, 4 debug, 5 verbose
+                (capped by Component config -> Log -> Maximum log verbosity).
+
+        config BRIDGE_LOG_LEVEL_NET
+            int "Log level: network (wifi, mdns, tcp)"
+            default 3
+            range 0 5
+
+        config BRIDGE_LOG_LEVEL_APP
+            int "Log level: application (app, echo, bridge, bplat, token, pair, hpair)"
+            default 3
+            range 0 5
+            help
+                "token" is never set below 2 (warning): the generated access token is printed
+                once at warning level.
+
+        config BRIDGE_BTSTACK_LOG_INFO
+            bool "BTstack internal info log (very verbose)"
+            default n
+            help
+                Enables ENABLE_LOG_INFO in btstack_config.h. HCI packet dumps are a separate
+                option: Component config -> BTstack Configuration -> Dump HCI traffic to stdout.
+
+        config BRIDGE_LOG_PAYLOAD
+            bool "Echo-test mode only: hex-dump RFCOMM payload (logs iAP2 content!)"
+            default n
+            help
+                Only has an effect in the echo-test application mode; the bridge mode never
+                logs payload bytes.
+
+        config BRIDGE_STATS_PERIOD_S
+            int "Statistics log period (s, 0 = off)"
+            default 30
+            range 0 3600
+            help
+                Bridge mode: "stats:" line of tag "bridge" (heap, session, byte counters, buffer
+                use). Echo test: its own statistics line.
+
+    endmenu
+
+endmenu

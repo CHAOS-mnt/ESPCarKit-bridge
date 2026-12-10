@@ -1,0 +1,33 @@
+# Dependencies and toolchains live inside the project but are never committed
+.deps/
+
+# ESP-IDF build output and local configuration (sdkconfig may contain Wi-Fi credentials)
+# (build directories contain sdkconfig.h with the Wi-Fi password and access token in plain text)
+build*/
+sdkconfig
+sdkconfig.old
+sdkconfig.local
+managed_components/
+dependencies.lock.bak
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs and captures produced by the test tools (HCI captures contain link keys and real addresses)
+*.log
+logs/
+*.pklg
+*.btsnoop
+*.pcap
+*.pcapng
+
+# Temporary files left by editors and tools
+*.tmp.*
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

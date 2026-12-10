@@ -1,0 +1,95 @@
+# ESP32 Bluetooth Classic Bridge - defaults for the original ESP32 (4 MB flash, no PSRAM).
+# Local changes (Wi-Fi credentials, token, ...) go into sdkconfig via menuconfig; sdkconfig is
+# git-ignored. Do not put credentials in this file.
+
+#
+# Target, flash, partitions
+#
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+#
+# FreeRTOS / system
+# 1000 Hz: BTstack's FreeRTOS run loop waits with pdMS_TO_TICKS(timeout); with 100 Hz short
+# timer timeouts would round down to 0 ticks.
+#
+CONFIG_FREERTOS_HZ=1000
+# The main task is the BT thread (BTstack run loop + Bluetooth callbacks + bridge logic).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
+CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
+
+#
+# Bluetooth: controller only (BTstack is the host via VHCI); Bluedroid and NimBLE off.
+# Dual mode controller: the BTstack port only compiles src/classic with CONFIG_BTDM_CTRL_MODE_BTDM.
+# BLE is the product carrier towards the Host (CONFIG_BRIDGE_BLE_ENABLE, default y, one LE link);
+# one BLE connection slot is also the minimum the controller allows.
+#
+CONFIG_BT_ENABLED=y
+CONFIG_BT_CONTROLLER_ONLY=y
+CONFIG_BT_CONTROLLER_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BTDM=y
+CONFIG_BTDM_CTRL_HCI_MODE_VHCI=y
+CONFIG_BTDM_CTRL_BLE_MAX_CONN=1
+CONFIG_BTDM_CTRL_BR_EDR_MAX_ACL_CONN=2
+CONFIG_BTDM_CTRL_BR_EDR_MAX_SYNC_CONN=0
+CONFIG_BTSTACK_INTERNAL_BT=y
+# CONFIG_BTSTACK_AUDIO is not set
+# CONFIG_BTSTACK_HCI_DUMP_STDOUT is not set
+
+#
+# Wi-Fi / Bluetooth software coexistence (single 2.4 GHz radio on the original ESP32). Only
+# matters when the optional TCP carrier (CONFIG_BRIDGE_TCP_ENABLE, off by default) starts Wi-Fi.
+#
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+
+#
+# Wi-Fi (used only with the optional, development-only TCP carrier CONFIG_BRIDGE_TCP_ENABLE):
+# station only, modest buffers (the bridge carries only control traffic and the iAP2 byte stream;
+# CarPlay audio/video never passes through the ESP32).
+#
+# CONFIG_ESP_WIFI_SOFTAP_SUPPORT is not set
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_RX_BA_WIN=6
+# IRAM: with the dual-mode BT controller (~33 KB IRAM) and Wi-Fi the 128 KB IRAM is ~99.9% full
+# when the Wi-Fi IRAM speed optimisations are on. Throughput is irrelevant here, so trade them
+# for IRAM headroom (Kconfig help: >10 KB and >17 KB IRAM saved).
+# CONFIG_ESP_WIFI_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_RX_IRAM_OPT is not set
+
+#
+# lwIP (TCP carrier only)
+#
+CONFIG_LWIP_LOCAL_HOSTNAME="esp32-bridge"
+CONFIG_LWIP_MAX_SOCKETS=8
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5760
+CONFIG_LWIP_TCP_WND_DEFAULT=5760
+# SO_LINGER (l_linger = 0) for the bridge's abortive closes (write stall, rejected connections,
+# reclaimed slots): an RST frees the lwIP connection entry at once instead of leaving it in
+# FIN_WAIT / TIME_WAIT. Without it setsockopt(SO_LINGER) fails and every close is a FIN.
+CONFIG_LWIP_SO_LINGER=y
+
+#
+# mDNS (managed component espressif/mdns, pulled in whenever CONFIG_BRIDGE_MDNS_ENABLE=y; that option defaults to y only with CONFIG_BRIDGE_TCP_ENABLE):
+# no console commands (would also require the console component).
+#
+# CONFIG_MDNS_ENABLE_CONSOLE_CLI is not set
+
+#
+# Logging: INFO by default, DEBUG can be enabled per tag at runtime
+#
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+#
+# mbedTLS: ChaCha20-Poly1305 for the session encryption (BRIDGE_ENCRYPTION_ENABLE selects these too)
+#
+CONFIG_MBEDTLS_CHACHA20_C=y
+CONFIG_MBEDTLS_POLY1305_C=y
+CONFIG_MBEDTLS_CHACHAPOLY_C=y

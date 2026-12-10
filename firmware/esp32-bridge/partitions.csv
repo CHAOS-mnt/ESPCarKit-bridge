@@ -1,0 +1,14 @@
+# ESP32 Bluetooth Classic Bridge - 4 MB flash, single factory app, no OTA.
+#
+# nvs      64 KiB: BTstack link keys (namespace "BTstack", NVM_NUM_LINK_KEYS = 16 entries),
+#                  PHY calibration data, and later the generated access token. Wi-Fi credentials
+#                  are not stored (the Wi-Fi driver is set to WIFI_STORAGE_RAM). 16 pages leave
+#                  plenty of room for NVS garbage collection / wear levelling.
+# phy_init  4 KiB: standard PHY init data partition (only read with
+#                  CONFIG_ESP_PHY_INIT_DATA_IN_PARTITION; kept for the standard layout).
+# factory   2 MiB: the image is about 1 MiB; flash above 0x220000 stays unused.
+#
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x10000
+phy_init, data, phy,     0x19000,  0x1000
+factory,  app,  factory, 0x20000,  0x200000

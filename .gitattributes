@@ -1,0 +1,6 @@
+# Keep LF line endings in the working tree on every platform. Shell scripts, Makefiles and
+# ESP-IDF configuration files break with CRLF, and the host tests are built from WSL.
+* text=auto eol=lf
+
+*.bin binary
+*.elf binary

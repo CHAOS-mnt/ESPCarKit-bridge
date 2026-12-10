@@ -1,0 +1,9 @@
+## Managed dependencies of the network component (ESP-IDF component manager).
+## mdns is only resolved / downloaded when CONFIG_BRIDGE_MDNS_ENABLE is set
+## (main/Kconfig.projbuild); exact version pinned for reproducible builds.
+dependencies:
+  espressif/mdns:
+    version: "==1.15.1"
+    require: private
+    rules:
+      - if: "$CONFIG{BRIDGE_MDNS_ENABLE} == True"
