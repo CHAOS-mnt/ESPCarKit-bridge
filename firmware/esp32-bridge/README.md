@@ -61,6 +61,11 @@ Everything project-specific is under **ESP32 Bluetooth Bridge** (`main/Kconfig.p
   default off, refuses Hosts that do not), buffer sizes (B2H / H2B at most
   65535 bytes, event reserve at least 400), timeouts (the RFCOMM transmit stall timeout, default
   10 s, must be smaller than the Host idle timeout, default 15 s).
+- **Host pairing (automatic access token)** – `BRIDGE_PAIRING_ENABLE` (default **on**): lets a Host
+  obtain the access token automatically over X25519 during an open pairing window instead of
+  copying it from the serial log. Auto-opens for 300 s at boot while unbound; short-pressing the
+  pairing button (default GPIO0 = `BOOT`) opens a 60 s window; holding 5–15 s and releasing clears
+  the binding. Disabled at run time if a build-time `BRIDGE_ACCESS_TOKEN` is set.
 - **Logging and diagnostics** – log levels per module group (the `token` tag never goes below
   warning), BTstack info log, payload hex dump (echo test only), statistics period.
   HCI packet dump: *Component config → BTstack Configuration → Dump HCI traffic*.
@@ -137,8 +142,15 @@ BTstack run loop.
   the SSID/password of a network the PC is on, rebuild and flash, read the board's IP address from
   the `wifi` log line (or mDNS, if `BRIDGE_MDNS_ENABLE` is on), and pass it as `--host` together with `--psk` (the token from the `token` log line).
   Wi-Fi shares the radio with Bluetooth, so expect lower Bluetooth throughput than BLE-only.
-- **Access token.** If *Access token (PSK)* is empty, the first boot generates a random 128-bit
-  token (32 hex characters), stores it in NVS and prints it framed by `=====` lines (always, on that first boot):
+- **Host pairing (default).** With `BRIDGE_PAIRING_ENABLE` (default on) and no build-time
+  `BRIDGE_ACCESS_TOKEN`, you do **not** need to read or copy the token over serial for normal use:
+  on first boot (while unbound), the bridge automatically opens a 5-minute pairing window so the
+  Host app can negotiate and save a 64-hex-character token via X25519 (stored in NVS). Once bound,
+  a short press of the `BOOT` button (GPIO0) opens a 60 s pairing window, and holding `BOOT` for
+  5–15 s then releasing clears the binding (generates a fresh random token and reopens the pairing
+  window).
+- **Access token (manual / CLI).** If *Access token (PSK)* is empty, the first boot generates a random 128-bit
+  token (32 hex characters) as the initial NVS token (replaced when a Host pairs) and prints it framed by `=====` lines:
 
   ```text
   W (...) token: ================================================================
