@@ -26,13 +26,12 @@ BTstack（`.deps/btstack`）：
   基于 NVS 的 TLV（`btstack_tlv_esp32`）、**基于 TLV 的 Link Key DB**（`btstack_link_key_db_tlv`，
   容量 `NVM_NUM_LINK_KEYS`）。所以 Link Key 持久化直接用现成实现，不自己写。
 - `components/btstack/CMakeLists.txt` 只在 `CONFIG_BTDM_CTRL_MODE_BTDM` 时才编译 `src/classic`。
-  因此控制器必须配置成 **Dual Mode**，即使不启用 BLE 承载（BRIDGE_PROTOCOL.md §14，编译选项 `BRIDGE_BLE_ENABLE`，默认开启，是产品承载；关闭时不广播、不建 GATT 和 L2CAP 服务，始终不初始化安全管理模块）。BLE 只用作 Host 承载：面向手机一侧不使用任何 BLE 功能，也不扫描 BLE 设备。
+  因此控制器必须配置成 **Dual Mode**：即使关掉 BLE 承载也是如此，因为 BR/EDR Only 下根本编译不出 Classic 部分。
+  BLE 承载（BRIDGE_PROTOCOL.md §14，编译选项 `BRIDGE_BLE_ENABLE`，默认开启）另外用到 Dual Mode 里的 LE 部分。
+  BLE 只用作 Host 承载：面向手机一侧不使用任何 BLE 功能，也不扫描 BLE 设备。
 - 同一个 `CMakeLists.txt` 无条件编译 `src/ble`、`src/ble/gatt-service` 和 `src/mesh` 下的全部源文件，
   所以 `btstack_config.h` 里**不能去掉 `ENABLE_BLE`**，否则在不修改 BTstack 的前提下无法通过编译。
-  本工程采用能通过编译的最小 BLE / Mesh 配置（各项的原因写在 `btstack_config.h` 的注释里）。仅在 `BRIDGE_BLE_ENABLE` 关闭时，
-  固件才从不调用任何 BLE 初始化或广播 / 扫描函数，此时 map 文件确认 `sm_init`、`att_server_init`、`mesh_init`、
-  `gap_advertisements_enable`、`gap_start_scan` 都没有被链接进镜像（以关闭 BLE 的构建为准；默认构建启用 BLE 承载，
-  会初始化并链接其中用到的部分）。副作用是 BTstack 启动时仍会向控制器发送 LE 初始化命令。
+  本工程采用能通过编译的最小 BLE / Mesh 配置（各项的原因写在 `btstack_config.h` 的注释里）。
 - BTstack port 的 VHCI 接收缓冲区按不含 H4 包类型字节的长度分配（`hci_transport_esp32_vhci.c`），拷贝时却包含该字节；
   当 `HCI_HOST_ACL_PACKET_LEN == HCI_ACL_PAYLOAD_SIZE` 时最大长度的 ACL 包会越界 1 字节。本工程不改 BTstack，
   而是在 `btstack_config.h` 里把 `HCI_INCOMING_PACKET_BUFFER_SIZE` 多留 1 字节来规避。
@@ -65,36 +64,64 @@ BTstack（`.deps/btstack`）：
   没有连接事件、MTU、对端地址。iAP2 解析器不做重同步，要求有序、无损、不插入不丢弃任何字节的流。
   iAP2 Identification 里需要配件的蓝牙 MAC（目前是随机生成的假地址）。
   → `ESP32Transport` 是 iPad 端全新的一层；Bridge 需要提供 RFCOMM 打开 / 关闭事件和自身的 BD_ADDR，协议里都有。
-- 两个参考项目都**没有**给出「手机主动连入配件」所需的 SDP record、CoD、EIR 的取值，也没有任何代码证明
-  iOS 会从一条蓝牙 iAP2 会话启动无线 CarPlay 到另一台设备。这是整个目标架构的关键前提，后来已在真机上验证（§9）；
-  重连、断线恢复、长时间运行等仍未验证，见 §11。
+- 两个参考项目都**没有**给出「手机主动连入配件」所需的 SDP record、CoD、EIR 的取值（因此 Accessory Profile 是未验证的可配置项，见 §9）。
 
 ## 2. 模块
 
 ```text
 firmware/esp32-bridge/
-├── main/                      入口、Kconfig（集中的配置入口）、app_config.h
+├── main/
+│   ├── main.c                       app_main（main task 即 BT 线程），按 Kconfig 选择应用模式
+│   ├── bridge_app.*                 bridge 模式的启动顺序：eventfd、访问令牌、bridge_init、蓝牙后端、可选的 TCP 承载和 mDNS
+│   ├── echo_test.*                  独立的 RFCOMM 回显测试模式：只用 bt_port，不用 bridge_core
+│   ├── app_config.*                 Kconfig → 类型化配置（各组件不直接读项目的 Kconfig）
+│   └── Kconfig.projbuild            集中的配置入口
 ├── components/
-│   ├── btstack_config/        本工程自己的 btstack_config.h（覆盖 BTstack port 默认值）
-│   ├── bridge_core/           与平台无关的核心（可在 Linux 上编译测试）
-│   │   ├── bridge_proto.*     帧头、流式解析器、全部消息体的编解码
-│   │   ├── frame_queue.*      有界缓冲：B→H 帧队列、H→B 字节环
-│   │   ├── bridge_manager.*   会话状态机、策略、流量控制、命令处理（运行在 BT 线程）
-│   │   ├── tcp_transport.*    TCP 承载：TCP Server、握手、认证、分帧、Host Session 管理（运行在 Net 线程；开发 / 测试承载，默认不启动）
-│   │   ├── bt_port.h          Bluetooth 后端接口（见 §5）
-│   │   └── bridge_platform.h  平台抽象：锁、唤醒 fd、时间、随机数、HMAC、日志、堆统计
-│   ├── bluetooth/             bt_port 的 BTstack 实现
-│   │   ├── bt_controller.c    BTstack 启动、HCI 状态、tick 定时器、跨线程投递
-│   │   ├── bt_gap.c           名称、CoD、EIR、扫描模式、ACL 事件
-│   │   ├── bt_bonding.c       SSP、配对门控、Link Key 管理
-│   │   ├── bt_sdp.c           声明式 SDP record 构建、注册、注销
-│   │   ├── bt_rfcomm.c        RFCOMM server / client、credit、发送、外呼耗时日志
-│   │   ├── bt_page.c          可选的外呼寻呼时钟偏移缓存（默认关）和耗时记录辅助
-│   │   └── bt_profiles.c      两套 profile 配置（见 BLUETOOTH_PROFILE.md）
-│   ├── network/               wifi_manager（STA、DHCP、重连）、mDNS（只服务可选的 TCP 承载，默认不启动，见下）
-│   └── platform_esp/          bridge_platform.h 的 ESP-IDF 实现、访问令牌（NVS）
-└── tests/host/                bridge_core 的 Linux 宿主测试：C 编解码对 vectors.json、
-                               带假 Bluetooth 后端的 bridge 模拟器（可被 tools/host_test.py 测试）
+│   ├── btstack_config/              本工程自己的 btstack_config.h（覆盖 BTstack port 默认值）
+│   ├── bridge_core/                 与平台无关的核心（可在 Linux 上编译测试）
+│   │   ├── include/
+│   │   │   ├── bridge.h             公开入口：配置、bridge_init / bridge_start_network、统计、Host 配对 API
+│   │   │   ├── bridge_proto.h       Bridge Protocol 编解码：帧头、流式解析器、全部消息体（纯函数；实现在 src/bridge_proto.c）
+│   │   │   ├── bridge_platform.h    平台抽象：锁、线程、唤醒 fd、时间、随机数 / HMAC / AEAD、配对钩子、日志、堆统计
+│   │   │   ├── bt_port.h            Bluetooth Classic 后端接口（见 §5）
+│   │   │   └── bt_le_port.h         BLE 承载的后端接口：一条 LE L2CAP 通道，按字节表达接收窗口（见 §5）
+│   │   └── src/
+│   │       ├── bridge.c             配置、一次性分配、连接 bridge_manager 和各承载、统计、跨承载的 Host 仲裁（blink_*）
+│   │       ├── bridge_link.h        BT 线程与承载共享的对象（一把互斥锁，见 §3）、单 Host 仲裁（代次、认领 / 释放、抢占）、承载唤醒
+│   │       ├── bridge_manager.*     BT 线程一侧：RFCOMM 会话状态机、Host 生命周期、命令处理、策略、RFCOMM credit
+│   │       ├── frame_queue.*        有界缓冲：B→H 帧队列、H→B 字节环、命令队列（自身不加锁，由 bridge_link 的锁保护）
+│   │       ├── host_session.*       与承载无关的 Host 会话：握手 / 认证、READY 分发、ERROR 与致命关闭、出站分帧、各种超时
+│   │       ├── bridge_enc.*         会话加密（协议 §4.6）：密钥导出、整帧就地加密 / 解密
+│   │       ├── bridge_pairing.*     Host 配对（协议 §4.5）：配对状态、HKDF 密钥导出、X25519 结果信箱
+│   │       ├── bplat_pairing_weak.c 配对钩子的弱默认实现（平台不支持 Host 配对时生效）
+│   │       ├── ble_transport.*      BLE 承载（产品承载，默认开）：一条 LE L2CAP 通道驱动一个 host_session，全部在 BT 线程
+│   │       └── tcp_transport.*      TCP 承载（开发 / 测试，默认不启动）：只有套接字和 select 循环，运行在 Net 线程
+│   ├── bluetooth/                   bt_port.h / bt_le_port.h 的 BTstack 实现（全部在 BT 线程）
+│   │   ├── include/
+│   │   │   ├── bt_backend.h         后端的类型化配置和启动 / run loop 入口（bt_port.h 之外的部分）
+│   │   │   └── bt_sdp.h             声明式 SDP record（实现在 src/bt_sdp.c：编译成二进制 record、注册、注销）
+│   │   └── src/
+│   │       ├── bt_internal.h        后端各文件共享的状态和钩子
+│   │       ├── bt_controller.c      BTstack 启动、HCI 状态、tick 定时器、跨线程投递
+│   │       ├── bt_gap.c             名称、CoD、EIR、扫描模式、ACL 连接跟踪
+│   │       ├── bt_bonding.c         SSP、配对门控、Link Key 管理
+│   │       ├── bt_profiles.c        两套 RFCOMM server profile 及其 SDP record（见 BLUETOOTH_PROFILE.md）
+│   │       ├── bt_rfcomm.c          RFCOMM server / client、手动 credit、发送、外呼耗时日志
+│   │       ├── bt_page.c            可选的外呼寻呼时钟偏移缓存（默认关）和耗时记录辅助
+│   │       ├── bt_inquiry.c         蓝牙扫描（inquiry，协议 §5.11）
+│   │       ├── bt_le.c              BLE 承载的后端（bt_le_port.h）：广播、GATT 特征、LE L2CAP 通道、接收 credit
+│   │       └── le_rx_acct.*         单条 LE L2CAP 通道的接收 credit 核算（纯逻辑，逐条照搬 BTstack 的处理）
+│   ├── network/                     只服务可选的 TCP 承载（默认不初始化，见下）
+│   │   ├── wifi_manager.*           Wi-Fi station：编译配置里的凭据、DHCP、指数退避重连
+│   │   └── bridge_mdns.*            可选的 mDNS 广告（_espbt-bridge._tcp）
+│   └── platform_esp/                bridge_platform.h 的 ESP-IDF 实现
+│       ├── include/platform_esp.h   ESP-IDF 专用的启动接口：eventfd VFS 注册、访问令牌、Host 配对支持
+│       ├── platform_internal.h      组件内部共享的声明
+│       ├── platform_esp.c           bplat_* 的实现
+│       ├── platform_token.c         访问令牌（PSK）：编译配置、NVS 或首次生成；配对绑定标记的存储
+│       ├── platform_aead.c          ChaCha20-Poly1305（mbedTLS）和启动自检
+│       └── platform_pairing.c       Host 配对的 ESP-IDF 侧：X25519 工作任务、配对按键、指示灯、mDNS TXT pair
+└── tests/host/                      bridge_core 的 Linux 宿主测试：单元测试（含假 Classic / BLE 后端）、C 编解码对 vectors.json、带模拟蓝牙后端的 bridge 模拟器 bridge_sim（tools/host_test.py 可直接测它）
 ```
 
 **承载的取舍**：产品承载是 BLE（`BRIDGE_BLE_ENABLE`，默认开）；TCP 承载（Wi-Fi station、TCP server、mDNS）
@@ -103,7 +130,7 @@ firmware/esp32-bridge/
 `bridge_init()` 仍会分配 TCP 会话的连接缓冲，只是不使用。`bridge_core` 里的 TCP 代码保留，因为宿主测试、模拟器、
 Mock Bridge 和 `tools/host_test.py` 都靠它。
 
-`bridge_core` 只依赖 C 标准库、POSIX socket / `select` / pthread 和 `bridge_platform.h`，不包含任何 ESP-IDF 或
+`bridge_core` 只依赖 C 标准库、POSIX socket / `select` 和 `bridge_platform.h`（线程、锁也经由它），不包含任何 ESP-IDF 或
 BTstack 头文件。这样协议、状态机、流控、TCP 处理这些最容易出错的部分可以在没有硬件的情况下，用与真机
 完全相同的源码在宿主机上跑完整的 Python 测试套件。
 
@@ -111,14 +138,17 @@ BTstack 头文件。这样协议、状态机、流控、TCP 处理这些最容�
 
 | 线程 | 来源 | 职责 |
 |---|---|---|
-| **BT 线程** | `app_main` 所在的 main task，执行 `btstack_run_loop_execute()` | 所有 BTstack 调用、`bluetooth/` 的全部回调、`bridge_manager` 的全部逻辑 |
-| **Net 线程**（仅启用 TCP 承载时） | `tcp_transport` 自己创建 | 唯一拥有所有 socket 的线程：`select()` 循环、accept、握手、认证、分帧、读写 |
+| **BT 线程** | `app_main` 所在的 main task，执行 `btstack_run_loop_execute()` | 所有 BTstack 调用、`bluetooth/` 的全部回调、`bridge_manager` 的全部逻辑；BLE 承载（`ble_transport` 及其 `host_session`） |
+| **Net 线程**（仅启用 TCP 承载时） | `bridge_start_network()`（`bridge_core/src/bridge.c`）创建，入口是 `tcp_transport` 的线程函数；`main/bridge_app.c` 只在启用了 TCP 承载、配置了 Wi-Fi、Wi-Fi 启动成功且取得了访问令牌（或关闭了认证）时调用它 | 唯一拥有所有 socket 的线程：`select()` 循环、accept、读写（`tcp_transport`），并驱动各连接的 `host_session`（握手、认证、分帧） |
+| `x25519`、`pair_ui`（仅启用 Host 配对时，`BRIDGE_PAIRING_ENABLE` 默认开） | `platform_esp/platform_pairing.c` 创建 | `x25519`：自检后每次做一个 X25519 计算，结果经 `bridge_pairing_x25519_done` 交回并唤醒等待的承载；`pair_ui`：配对按键轮询、指示灯、配对窗口。只通过 `bridge_pairing_*`（在 `bridge_link` 的锁下）接触 bridge 状态，不调用 BTstack，不碰 socket |
 | Wi-Fi / lwIP / 控制器任务（Wi-Fi 和 lwIP 仅启用 TCP 承载时） | ESP-IDF | 不直接接触 bridge 状态；Wi-Fi 事件只更新 `wifi_manager` 内部状态 |
+
+默认的 BLE-only 构建没有 Net 线程：BLE 承载跑在 BT 线程上（§5）。本节和 §4 里 Net 线程一侧的描述以 TCP 承载为例。
 
 规则：
 
 - BTstack API 只在 BT 线程调用。Net 线程需要 BT 线程做事时，把请求放进共享队列，再调用
-  `bt_port_post()`（内部是 `btstack_run_loop_execute_on_main_thread`），BT 线程随后执行 `bridge_manager_on_post()`。
+  `bt_port_post()`（内部是 `btstack_run_loop_execute_on_main_thread`），BT 线程随后在 `bridge_manager` 的 `on_post` 回调里处理。
 - BT 线程的回调里**没有任何阻塞调用**：不碰 socket，只在很短的互斥锁保护下读写共享缓冲，然后写 eventfd 唤醒 Net 线程。
 - Net 线程用非阻塞 socket，自己处理 partial read / write，从不长时间持有共享锁。
 - socket 只有一个所有者（Net 线程），所以不存在「一个线程在读、另一个线程 close」的竞态。
@@ -126,26 +156,32 @@ BTstack 头文件。这样协议、状态机、流控、TCP 处理这些最容�
 ### 共享对象（`bridge_link`，一把互斥锁保护）
 
 ```text
-            BT 线程                                              Net 线程
+            BT 线程                                       承载线程（TCP：Net；BLE：BT）
   ┌──────────────────────────┐   b2h 帧队列（完整帧，有序）   ┌────────────────────────┐
-  │ bridge_manager           │ ─────────────────────────────► │ tcp_transport          │
-  │  RFCOMM RX → DATA 帧     │   事件 / 响应 / DATA 混排保序  │  取整帧 → 非阻塞 send  │
-  │  事件、命令响应          │                                │                        │
-  │                          │   h2b 字节环（DATA payload）   │                        │
+  │ bridge_manager           │ ─────────────────────────────► │ 承载 + host_session    │
+  │  RFCOMM RX → DATA 帧     │   事件 / 响应 / DATA 混排保序  │ (tcp_ / ble_transport) │
+  │  事件、命令响应          │                                │  取整帧 → 承载发送     │
+  │  Host 生命周期           │   h2b 字节环（DATA payload）   │                        │
   │  CAN_SEND_NOW → 取字节   │ ◄───────────────────────────── │  解析帧 → DATA 入环    │
-  │  命令执行                │   命令队列（定长小结构体）     │  命令 / ATTACH / DETACH│
+  │  命令执行                │   命令队列（定长小结构体）     │  命令入队、认领 Host   │
   └──────────────────────────┘ ◄───────────────────────────── └────────────────────────┘
-        ▲  bt_port_post()：Net → BT                 eventfd：BT → Net  ▲
+        ▲  bt_port_post()：承载 → BT          承载唤醒（TCP 是 eventfd）：BT → 承载  ▲
 ```
+
+图里右侧方框的协议逻辑（分帧、握手、命令、认领 / 释放 Host）都在 `host_session` 里；`tcp_transport` 只提供套接字和 select 循环，
+`ble_transport` 只提供 LE L2CAP 通道。BLE 承载跑在 BT 线程上，所以它的「唤醒」是标记后投递给 BT 线程，由 `bridge_manager`
+在 `on_post` / `on_tick` 末尾调用它的服务函数（§5）。
 
 - **b2h 帧队列**：字节环，里面是一个接一个的完整帧（8 字节头 + payload）。BT 线程是唯一写者，写入的就是
   最终要发到 TCP 上的字节。因为事件、响应和 `DATA` 都按产生顺序进同一个队列，协议要求的顺序保证
   （`RFCOMM_OPENED` → `DATA…` → `RFCOMM_CLOSED`）天然成立。Net 线程每次取出一个完整帧到自己的连接发送缓冲再发。
 - **h2b 字节环**：只存 `DATA` 的 payload。Net 线程是唯一写者，写入时在同一把锁下比对帧的 Session ID 和
-  当前会话 ID，不匹配就丢弃并计数——这保证了旧会话的数据不会漏进新会话。
-- **命令队列**：定长条目（类型、Request ID、最多 32 字节参数、Host 代次）。握手成功后的 `ATTACH` 和连接结束时的
-  `DETACH` 也作为条目走这个队列，所以 BT 线程看到的 Host 生命周期与命令严格有序。
-- **Host 代次（generation）**：每个通过认证的连接一个递增编号。BT 线程处理 `ATTACH(gen)` 时清空 b2h 队列、
+  当前会话 ID、连接的 Host 代次和 h2b 所属代次，不匹配就丢弃并计数——这保证了旧会话或旧 Host 的数据不会漏进新会话。
+- **命令队列**：定长条目（类型、Request ID、最多 32 字节参数、发出它的 Host 代次）。
+- **Host 生命周期**：不走命令队列。会话认证通过时用 `blink_host_claim()` 认领 Host（发布 `want_gen`），结束时用
+  `blink_host_release()` 释放；BT 线程把自己已挂接的代次向 `want_gen` 收敛（挂接 / 摘除），并且在执行代次不同的命令之前先收敛。
+  连接只有在认领之后才能发命令，所以 BT 线程看到的 Host 生命周期与命令严格有序，也不需要为生命周期预留队列空间。
+- **Host 代次（generation）**：每个通过认证的连接一个递增编号（由 `blink_host_claim()` 分配，不论哪个承载）。BT 线程挂接 `gen` 时清空 b2h 队列、
   把队列标记为属于 `gen`，再写入 `BRIDGE_READY` 快照；Net 线程只在队列代次等于当前连接代次时才从中取帧。
   这样旧连接残留的帧永远不会发给新连接，`BRIDGE_READY` 一定是新连接收到的第一个帧，且快照与其后的事件之间没有空隙。
 
@@ -200,9 +236,7 @@ b2h 队列 8 KiB、h2b 环 8 KiB、每个连接槽（共 2 个：当前会话 + 
 - AEAD 是平台钩子 `bplat_chachapoly_seal` / `bplat_chachapoly_open`：ESP32 上是 mbedTLS 的 chachapoly
   （`platform_esp/platform_aead.c`，上下文放在调用者栈上，约 0.5 KiB；启动时用 RFC 8439 向量自检，
   自检失败则关闭加密，若配置为必须加密则不启动任何 Host 服务）；宿主测试用 `tests/host/chachapoly.c`。
-  ESP32 上这条 mbedTLS 路径已在真机上端到端运行：当前默认（BLE-only）固件上板后启动自检通过，
-  一个 iPadOS Host App（不在本仓库）经 BLE 在它上面建立过多个加密会话。硬件上没有测过的：TCP 承载上的加密、
-  错误路径（`DECRYPT_FAILED`、`ENCRYPTION_REQUIRED` 等）、固件侧「必须加密」的配置，见 §11。
+  硬件验证情况见 §9、§11。
 - Kconfig：`BRIDGE_ENCRYPTION_ENABLE`（默认开，Host 请求时才启用）和 `BRIDGE_ENCRYPTION_REQUIRED`（默认关）。
   关闭认证的构建不支持加密。
 
@@ -286,7 +320,7 @@ Create_Connection（「盲寻呼」：PSR R0、无时钟偏移，页超时默认
 最大年龄 `BRIDGE_PAGE_CLOCK_OFFSET_MAX_AGE_S`（默认 86400）。只用公开的 BTstack API，没有改 BTstack。
 `BRIDGE_PAGE_AB_TEST`（依赖缓存选项，默认关）让连续的外呼在缓存寻呼和盲寻呼之间交替，仅用于测量。
 每次外呼的耗时日志（tag `bt_rfcomm`，`connect +N ms: …` 与一行 `connect timing: page … sdp … rfcomm … total … (cached offset: yes/no)`）与这些选项无关，始终开启。
-缓存默认关是因为一次 10 次连接的硬件对照（缓存寻呼与盲寻呼交替，一台 iPhone）没有显示出好处，结果见 §9，未验证的部分见 §11。
+缓存默认关，因为硬件对照没有显示出好处（§9、§11）。
 
 **策略在 `bridge_manager`，机制在后端。** 配对模式的开关和超时、`HOST_CONFIRMS`、无 Host 时拒绝连入、
 各种守护超时，都由 `bridge_manager` 通过 `on_tick` 和上面的函数实现；后端只负责把这些意图翻译成 BTstack 调用。
@@ -298,21 +332,23 @@ Create_Connection（「盲寻呼」：PSR R0、无时钟偏移，页超时默认
 
 Host 会话逻辑（握手、认证、分帧、READY 分发、超时、半关闭排空）在 `host_session.[ch]` 里，不依赖套接字；`tcp_transport.c`
 只负责套接字和 select 循环并驱动它。「当前 Host」的代数分配和抢占在 `bridge_link`（`blink_host_claim` / `blink_host_release`），
-为 TCP 和 BLE 两种承载共用（BLE 承载见下）。本文档 §2、§3 里把这些职责写在 `tcp_transport` 名下的地方以此为准。
+为 TCP 和 BLE 两种承载共用（BLE 承载见下）。
 从新代数被认领的那一刻起，旧代数的命令和数据不再生效（会话层和 `process_link` / `cb_on_rfcomm_can_send` 两层检查）。
 `net_wait_*` 等待标志是按承载的位掩码；跑在蓝牙线程上的承载用 `blink_register_bt_carrier` 注册服务函数，被唤醒时只做标记并投递，
 由管理器在 `on_post` / `on_tick` 末尾调用（`blink_run_services`），不会重入。注册必须在 `bt_port_set_callbacks` 和网络线程启动之前完成。
 
-BLE 承载由两部分组成：后端 `components/bluetooth/src/bt_le.c`（接口 `bt_le_port.h`，按字节数表达接收窗口，内部换算成 L2CAP credit：
+BLE 承载由两部分组成：后端 `components/bluetooth/src/bt_le.c` 和 `bridge_core/src/ble_transport.c`。
+
+后端 `bt_le.c`（接口 `bt_le_port.h`）按字节数表达接收窗口，内部换算成 L2CAP credit：
 MPS 247、MTU 492。credit 按实际收到的 K-frame 核算：`bt_le.c` 用 BTstack 公开的 `hci_dump_init()` 装了一个自定义 `hci_dump_t`，
 在 BTstack 处理之前看到每个入站 HCI ACL 包，交给纯逻辑模块 `le_rx_acct.[ch]`（宿主测试 `tests/host/test_le_rx_acct.c`）；该模块逐条照搬 BTstack 的 ACL 重组和
 `l2cap_credit_based_handle_pdu`。接收空间按字节预留：已收到的半个 SDU 的字节、已完整但还没交付的 SDU 的字节，再加上对端手上每个 credit 按 247 字节算。
 只要上报的空间够，收到 K-frame 时（不必等整个 SDU 交付）就能补发 credit；接收缓冲不小于 MTU + MPS − 1 = 738 字节时，任何分段方式都不会死锁。
-同一个钩子还把 BTstack 的 ERROR 级日志（令牌桶限流后）转到串口。早期版本按「L 字节的 SDU 用了 ceil((L+2)/247) 个 credit」估算；
-实测一个 iPad Host 每个 K-frame 的载荷最多 243 字节（492 字节的 SDU 被分成 243 + 243 + 8；其他设备 / 系统版本没测），每个满 SDU 漏 1 个 credit，用 iPad 作 Host 时同一通道第 5 次 iAP2 引导就会停住。
-现在的核算方式已在真机上验证，同一通道连续 7 次引导通过）和 `bridge_core/src/ble_transport.c`
-（跑在蓝牙线程上，驱动同一个 `host_session`；会话暂停时未处理的字节进入有界缓冲，上报的接收空间等于缓冲余量；
-定时靠 `blink_set_bt_deadline` + 管理器的 100 ms tick）。缓冲只在启用 BLE 时分配，约 6.7 KB。
+不能按 SDU 长度估算 credit，因为 Host 的分段方式无法假设：实测一个 iPad Host 每个 K-frame 的载荷最多 243 字节（492 字节的 SDU 被分成 243 + 243 + 8）。
+同一个钩子还把 BTstack 的 ERROR 级日志（令牌桶限流后）转到串口。
+
+`ble_transport.c` 跑在蓝牙线程上，驱动同一个 `host_session`；会话暂停时未处理的字节进入有界缓冲，上报的接收空间等于缓冲余量；
+定时靠 `blink_set_bt_deadline` + 管理器的 100 ms tick。缓冲只在启用 BLE 时分配，约 6.7 KB。
 
 ## 6. 策略摘要
 
@@ -320,10 +356,8 @@ MPS 247、MTU 492。credit 按实际收到的 K-frame 核算：`bt_le.c` 用 BTs
 
 - **配对**：默认 IO Capability 为 `DisplayYesNo`。配对只在以下情况被允许：配对模式开启，或对端是 Host
   发起的 `RFCOMM_CONNECT` 的目标**且本机没有保存它的 Link Key**。其他情况对 `IO Capability Request` 回复否定应答。
-  后一个条件是必需的：密钥有效的已配对设备根本不会走到 IO Capability 交换，所以「目标已配对却要求配对」
-  只可能是对端丢了密钥或者有人冒用地址，放行的话冒充者可以在寻呼期间把密钥换掉。
-  已配对设备在配对模式之外要求重新配对同样被拒绝：正常重连用已保存的 Link Key，根本不会走到 IO Capability 交换，
-  放行的话冒充者可以用 Just Works 把密钥换掉。
+  因此已配对设备在配对模式之外要求重新配对（包括作为 `RFCOMM_CONNECT` 的目标）一律被拒绝：密钥有效的已配对设备
+  根本不会走到 IO Capability 交换，这种请求只可能是对端丢了密钥或者有人冒用地址，放行的话冒充者可以用 Just Works 把密钥换掉。
   RFCOMM（连入和连出）要求链路已加密（BTstack security level 2：需要加密，不要求 MITM 保护，Just Works 的密钥也满足）。
 - **配对模式**：启动时是否进入由 Kconfig 决定（默认：没有任何配对记录时进入，持续 300 秒）。
 - **访问控制**：Host 承载（BLE，启用时还有 TCP）默认要求 PSK 认证。Kconfig 里没有配置令牌时，首次启动随机生成 128 位令牌存入 NVS，
@@ -331,8 +365,8 @@ MPS 247、MTU 492。credit 按实际收到的 K-frame 核算：`bt_le.c` 用 BTs
   熵源时才是真随机；令牌在启动早期、Wi-Fi（如果启用）和蓝牙启动之前生成，期间用 `bootloader_random_enable()` 打开
   SAR ADC 熵源，并按 ESP-IDF 给出的该熵源的产出速率放慢读取。
   关闭认证需要显式的 Kconfig 选项。
-- **Host Session 结束**：`DETACH` → 关闭 RFCOMM / 取消主动连接 → 清空缓冲 → 配对确认改按无 Host 策略处理。
-- **恢复**：（TCP 承载）Wi-Fi 断线自动重连；监听 socket 绑定在 `INADDR_ANY`，Wi-Fi 重连后继续可用；Host 重连即恢复，全程不需要重启。
+- **Host Session 结束**：BT 线程摘除 Host（detach）→ 关闭 RFCOMM / 取消主动连接 → 清空缓冲 → 配对确认改按无 Host 策略处理。
+- **恢复**：Host 重连即恢复，全程不需要重启。TCP 承载另外处理 Wi-Fi 断线：自动重连；监听 socket 绑定在 `INADDR_ANY`，Wi-Fi 重连后继续可用。
 
 ## 7. Wi-Fi 与蓝牙共存
 
@@ -349,10 +383,10 @@ MPS 247、MTU 492。credit 按实际收到的 K-frame 核算：`bt_le.c` 用 BTs
 
 ## 8. 日志与诊断
 
-- 各模块使用独立的 ESP-IDF log tag（`bt_ctrl`、`bt_gap`、`bt_bond`、`bt_sdp`、`bt_rfcomm`、`wifi`、`tcp`、`bridge`），
-  默认级别由 Kconfig 设置，可以按 tag 调整。
+- 各模块使用独立的 ESP-IDF log tag：蓝牙 `bt_ctrl`、`bt_gap`、`bt_bond`、`bt_sdp`、`bt_rfcomm`、`bt_inq`、`bt_le`；承载 `ble`、`tcp`（Host 会话的日志用所在承载的 tag）；网络 `wifi`、`mdns`；应用 `app`、`echo`、`bridge`、`bplat`、`pair`、`hpair`、`token`、`aead`。
+  级别按 Kconfig 的三组（`BRIDGE_LOG_LEVEL_BT` / `_NET` / `_APP`，`ble` 归入网络组）设置，`token` 不低于 warning；`bt_inq` 和 `aead` 不在这三组里，用 ESP-IDF 的默认级别。都可以按 tag 调整。
 - 周期性统计（默认每 30 s，Kconfig 可关）：可用堆、最小可用堆、两个方向的累计字节数、缓冲占用、会话状态。
-- HCI 抓包（BTstack 的 `CONFIG_BTSTACK_HCI_DUMP_STDOUT`）和 payload 十六进制日志默认关闭，需要显式打开。
+- HCI 抓包（BTstack 的 `CONFIG_BTSTACK_HCI_DUMP_STDOUT`）默认关闭；payload 十六进制日志（`BRIDGE_LOG_PAYLOAD`）只在回显测试模式下有效，默认关闭。
 - 自动生成的访问令牌默认每次启动打印一行（`BRIDGE_TOKEN_LOG_AT_BOOT`，可关闭；新生成时总会打印一次；Kconfig 里配置的令牌从不打印）。payload 日志打开时会输出 iAP2 内容。
 
 ## 9. 已确认的事实与未验证的假设
@@ -360,10 +394,10 @@ MPS 247、MTU 492。credit 按实际收到的 K-frame 核算：`bt_le.c` 用 BTs
 | 项 | 状态 |
 |---|---|
 | BTstack 在 ESP32 上经 VHCI 运行、RFCOMM / SDP / SSP / Link Key TLV 的 API 与本文一致 | 已对照固定版本源码确认 |
-| iPhone 上 iAP2 服务的 UUID 是 `00000000-deca-fade-deca-deafdecacafe`，已配对的普通蓝牙主机可以查询它并主动连出，发送 `FF 55 02 00 EE 10` 后手机原样回显 | **已实测**：Windows 自带蓝牙栈 + RTL8761B dongle，用 `tools/win_bt_iap2_probe.py`。SDP 返回服务名 `Wireless iAP`、RFCOMM channel 1、Profile SerialPort；62 ms 后收到回显。之后在 ESP32 上同样验证：本固件 SDP 查询后主动连出（RFCOMM MTU 1007），手机原样回显 |
+| iPhone 上 iAP2 服务的 UUID 是 `00000000-deca-fade-deca-deafdecacafe`，已配对的普通蓝牙主机可以查询它并主动连出，发送 `FF 55 02 00 EE 10` 后手机原样回显 | **已实测**：Windows 自带蓝牙栈（`tools/win_bt_iap2_probe.py`）和 ESP32 上的本固件（SDP 查询后主动连出，RFCOMM MTU 1007）都收到原样回显。SDP 返回服务名 `Wireless iAP`、RFCOMM channel 1、Profile SerialPort |
 | 配件侧 iAP2 record 的 UUID（`…decacaff`）及其它属性、无线 CarPlay 所需的 CoD / EIR | **未验证**。参考项目里没有出处，属于公开资料层面的认识；做成可配置的 Accessory Profile |
 | iOS 会接受由 ESP32 发起的 iAP2 蓝牙会话并据此向 iPad 的 IP 发起无线 CarPlay | **已在真机上验证**（未安装任何配套 App 的 iPhone → ESP32 上的本固件 → 一个 iPadOS Host App，不在本仓库）：CarPlay 画面显示在 iPad 上，触控和音频正常。蓝牙身份（ESP32）与 IP 接收端身份（iPad）可以分离，不需要配件自建 AP，也不需要 ESP32 发布 iAP2 的 SDP record。AirPlay 建立后 CarPlay 不再依赖蓝牙链路（见表后「CarPlay 建立之后的蓝牙链路」）。未测：重连、断线恢复、长时间运行、通话 / Siri |
-| ESP32 控制器在 Wi-Fi 共存下保持 RFCOMM 链路稳定（TCP 承载的开发构建；默认的 BLE-only 构建不启动 Wi-Fi，上板后空闲堆约 131 KB，一个 iPadOS Host App 已在真机上经 BLE 连接它多次并多次完成 CarPlay 引导） | **与 iPhone 之间已实测**：60 KB 往返逐字节一致，会话正常关闭（发送帧长上限 358 字节）。CarPlay 建立后（Host 不主动断开 RFCOMM 时，见表后说明）iAP2 链路保持，iPhone 约每秒发一条几十到一百多字节的消息。长时间稳定性未测。**与一个 RTL8761B USB dongle 之间不稳定**：寻呼经常失败，ESP32 发出的数据偶尔得不到确认并卡住链路，原因未查明，见 §10.1 |
+| ESP32 控制器在 Wi-Fi 共存下保持 RFCOMM 链路稳定（只涉及 TCP 承载的开发构建；默认的 BLE-only 构建不启动 Wi-Fi） | **与 iPhone 之间已实测**：60 KB 往返逐字节一致，会话正常关闭（发送帧长上限 358 字节）；CarPlay 建立后 iAP2 链路保持（见表后说明）。长时间稳定性未测。**与一个 RTL8761B USB dongle 之间不稳定**：寻呼经常失败，ESP32 发出的数据偶尔得不到确认并卡住链路，原因未查明，见 §10.1 |
 | 对已知手机用缓存的时钟偏移寻呼比盲寻呼快 | **未证明**。10 次对照（一台 iPhone，缓存寻呼与盲寻呼交替）：第 2–8 次（亮屏或刚锁屏，逐次状态未记录）两种都在 0.2–1.2 秒，第 1 次（启动后首次、盲、尚无缓存）2.97 秒，原因未查明；锁屏闲置后两种都慢（盲 10.9 秒、缓存 6.0 秒，各一个样本）；长时间寻呼推断跟手机状态有关。缓存默认关 |
 | 控制器接受固件自己发的 Create_Connection（带偏移、PSR R2）；HCI_Read_Clock_Offset 读回稳定 | **已实测**：5 次缓存寻呼的 Create_Connection 都被接受，没有回退或错误；偏移 `0x2944` → `0x2946`（约 3 分钟）。事件 `0x20`（PSR 变化）从未出现 |
 | ESP32 为 ACL 外设角色时读到的偏移要取反（`PAGE_NEGATE_PERIPHERAL_READ`，按规范字面推断） | **未验证**：测试中 ESP32 始终是中心角色，这条路径从未执行；控制器在外设角色下是否按规范字面返回也未知 |
@@ -376,15 +410,15 @@ Host 也可以选择不执行、让 RFCOMM 保持打开，这时 iAP2 链路一�
 
 **已在硬件上验证的功能**（未注明承载的项与承载无关；经 TCP 的结果用的是启用 TCP 承载的开发构建）：
 
-- ESP32 正常启动，蓝牙控制器初始化成功。
+- ESP32 正常启动，蓝牙控制器初始化成功；默认 BLE-only 构建不初始化 Wi-Fi，空闲堆约 131 KB。
 - SSP 配对：Bridge 发起（对 iPhone）和对端发起（PC）两种都成功；配对记录在重启和重新烧录后保留，之后免配对重连。
 - RFCOMM：主动连出到 iPhone（MTU 1007），PC 连入。
 - 与 iPhone 之间 60 KB 往返逐字节一致。
 - `tools/host_test.py test bad-frames`（握手错误、错误 PSK、版本不匹配、未知命令、非法参数、过期数据、坏帧头、超长帧）对真机通过（经 TCP）。
 - Host 断开后 Bridge 约 30–60 毫秒内关闭 RFCOMM，Host 可以立即重连（经 TCP）。
-- BLE 承载与一个 iPadOS Host App 端到端走通，包括 iAP2 引导和 CarPlay。
+- BLE 承载与一个 iPadOS Host App 端到端走通（多次连接），包括多次 iAP2 引导和 CarPlay。
 - Host 配对（协议 §4.5）：经 TCP 和经 BLE 都成功。
-- 会话加密（协议 §4.6）：经 BLE 的加密会话（见 §4「会话加密」）。
+- 会话加密（协议 §4.6）：mbedTLS chachapoly 启动自检通过，经 BLE 建立过多个加密会话。
 
 已知问题与限制见 §10，尚未在硬件上验证的事项见 §11。
 
@@ -427,7 +461,7 @@ Host 也可以选择不执行、让 RFCOMM 保持打开，这时 iAP2 链路一�
 - 同一时刻只支持一个 RFCOMM 会话和一个 Host Session。
 - （TCP 承载）同一时刻只允许一个握手中的 TCP 连接：局域网里一个不断重连的未认证客户端可以让崩溃后重连的 Host 抢不到握手机会
   （已建立的会话不受影响）。TCP 承载只面向受信任的局域网。
-- 没有协商会话加密（协议 §4.6）的会话，握手之后的流量没有加密和完整性保护。会话加密已在真机上经 BLE 与一个 iPadOS Host App 走通（见 §4「会话加密」）。
+- 没有协商会话加密（协议 §4.6）的会话，握手之后的流量没有加密和完整性保护。
   测试时用 `tools/host_test.py --encryption {auto,require,off}`，Mock Bridge 和模拟器用 `--no-encryption` / `--require-encryption` 切换。
 - 蓝牙后端的两个边角情况可能让连接尝试长时间占用：等待 SDP 客户端时目标链路已存在；BTstack 的 SDP 客户端
   在一次失败后停在等待状态。后者在不修改 BTstack 的前提下无法修复，重启可恢复。
@@ -437,15 +471,11 @@ Host 也可以选择不执行、让 RFCOMM 保持打开，这时 iAP2 链路一�
 
 TCP Client 模式、OTA、多设备并发。
 
-曾实验性地尝试过 SoftAP 热点模式：ESP32 自建 Wi-Fi 热点，iPhone 和 iPad 都连到它，CarPlay 音视频经 ESP32 转发。
-CarPlay 能出画面但很卡，基本不可用（性能不足的具体原因没有定位），该方案已放弃。
-
 ## 11. 未验证事项
 
 以下各项没有在硬件上验证过（或只验证了其中注明的部分）。
 
-- **默认 BLE-only 构建**：已上板正常启动（Wi-Fi 不初始化，加密自检通过，BLE 承载启动，空闲堆约 131 KB），
-  一个 iPadOS Host App 经 BLE 连接过多次、完成过多次 CarPlay 引导，并建立过多个加密会话。下面列出的配对、加密错误路径等仍未逐项实测。
+- **默认 BLE-only 构建**：基本路径已上板验证（§9）；下面列出的配对、加密错误路径等仍未逐项实测。
 - **Host 配对**：经 TCP 和经 BLE 的首次配对已在真机上成功，重启后保持已绑定且不自动打开配对窗口。未测：
   按住按键 5–15 秒清除绑定；按住超过 15 秒被忽略；配对窗口到时；旧 PSK 被拒；配对中途断开；存盘失败；LED；BLE 特征值里的配对标志。
 - **会话加密**：TCP 承载上的加密会话；接近 4080 字节的 `DATA` 和大流量；`DECRYPT_FAILED` / `ENCRYPTION_REQUIRED` 等错误路径；

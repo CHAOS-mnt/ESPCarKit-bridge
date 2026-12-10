@@ -1,8 +1,8 @@
 # ESP32 Bluetooth Classic Bridge Protocol v1
 
-本文档定义 ESP32 Bridge（下称 **Bridge**）与 Host Application（下称 **Host**，目标是 iPadOS App，
-开发和测试时也可以是 `tools/host_test.py`）之间的通信协议。目标是：只读本文档、配合 `tools/mock_bridge.py`，
-就能独立实现一个兼容的客户端（例如 Swift `ESP32Transport`），不需要阅读固件源码。
+本文档定义 ESP32 Bridge（下称 **Bridge**）与 Host Application（下称 **Host**，例如 iPadOS Host App，
+开发和测试时也可以是 `tools/host_test.py`）之间的通信协议，是 Host 一侧的接口规范：只读本文档、配合 `tools/mock_bridge.py`，
+就能独立实现一个兼容的 Host，不需要阅读固件源码。
 
 - 协议版本：**1**
 - 传输：协议与承载无关，两种承载上的字节流完全相同。参考固件的**产品承载是 BLE**（LE L2CAP 通道，§14，默认开启）；
@@ -11,25 +11,25 @@
 - 默认端口：**7654**（可配置，仅 TCP 承载）
 - mDNS（可选，仅 TCP 承载；BLE 承载靠广播和 GATT 特征发现，§14.1）：服务类型 `_espbt-bridge._tcp`，TXT 记录 `proto=1`、`name=<蓝牙本地名>`，支持配对的固件还有 `pair=0` 或 `pair=1`（配对窗口是否开着，§4.5）
 - 字节序：所有多字节整数均为 **大端（network byte order）**
-- 本协议与平台无关，不依赖 BTstack 的任何内部数据结构，也不依赖 PlayPort 的任何接口
+- 本协议与平台无关，不依赖 BTstack 的任何内部数据结构
 
 ## 1. 设计选择
 
-**单连接 + 二进制帧**，而不是独立的 Control Socket 和 Data Socket。依据：
+**单连接 + 二进制帧**，而不是独立的控制连接和数据连接。依据：
 
 1. 控制事件和数据之间有严格的先后关系（`RFCOMM_OPENED` 必须先于该会话的第一个 `DATA`，
    该会话的最后一个 `DATA` 必须先于 `RFCOMM_CLOSED`）。单连接天然保序，双连接需要额外的同步机制。
-2. 生命周期只有一个：TCP 断开即 Host Session 结束，不存在「一条断了另一条还在」的半开状态。
-3. ESP32 的 socket 和内存都有限，一个连接一套缓冲区。
-4. Swift `NWConnection` 和 Python `socket` 实现一个 8 字节定长头的分帧都很简单。
+2. 生命周期只有一个：承载连接断开即 Host Session 结束，不存在「一条断了另一条还在」的半开状态。
+3. ESP32 的连接资源和内存都有限，一个连接一套缓冲区。
+4. 8 字节定长头的分帧在任何平台上都容易实现。
 
-代价是控制命令和数据共享同一条流，Host→Bridge 方向存在队头阻塞，见 [§8 流量控制](#8-流量控制与缓冲)。
+代价是控制命令和数据共享同一条流，Host→Bridge 方向存在队头阻塞，见 [§8 流量控制](#8-data-与流量控制)。
 
 RFCOMM payload 在 `DATA` 帧里原样传输，不做 Hex / Base64 / 转义。Bridge 不解析 payload。
 
 ## 2. 帧格式
 
-TCP 是字节流：一次 read 可能拿到半个帧，也可能拿到多个帧。**接收方必须按下面的头部自行重组帧**，
+承载是字节流（TCP 连接或 BLE 的 L2CAP 通道，§14.3）：一次 read 可能拿到半个帧，也可能拿到多个帧。**接收方必须按下面的头部自行重组帧**，
 不得假设一次 read / write 对应一个帧，也不得假设一个 `DATA` 帧对应一个 RFCOMM 包或一个上层协议包。
 
 每个帧 = 8 字节头 + `length` 字节 payload：
@@ -181,7 +181,7 @@ mac_bridge = HMAC-SHA256(key = PSK, msg = "EBRG1 bridge" || client_nonce || serv
   **配置了 PSK 的 Host 遇到 `AUTH_REQUIRED = 0` 必须拒绝继续**（直接关闭连接，不发送 `AUTH`），防止被降级。
 
 认证本身不是加密。**没有启用 §4.6 会话加密的会话**，握手之后的流量是明文且没有完整性保护：能在链路上改包的攻击者可以注入命令，
-这样的会话只适合受信任的局域网。双方都支持时应当启用会话加密。
+这样的会话只适合受信任的环境（例如开发用的局域网；BLE 承载见 §14.5）。双方都支持时应当启用会话加密。
 
 Host 先于 Bridge 出示认证码，所以抓到一次握手的人（或一个冒充 Bridge 的设备）可以对 PSK 做离线穷举。
 因此 **PSK 应当是至少 128 位的随机值**（例如 32 个十六进制字符），不要用人能记住的口令。固件自动生成的令牌满足这一点。
@@ -201,8 +201,8 @@ Bridge 同一时刻只服务一个 Host Session。当已有 READY 的会话时�
 
 ### 4.5 配对：自动设定 PSK（可选）
 
-> **状态：固件、Python 工具、Mock Bridge 和一个 iPadOS Host App（不在本仓库）都已实现。经 TCP 和经 BLE 的配对都已在真机上走通
-> （ESP32 ↔ 一个 iPadOS Host App）。长按清除绑定、窗口到时、旧 PSK 被拒等还没有在硬件上测过，见 `docs/FIRMWARE_ARCHITECTURE.md` §11。**
+> **状态：固件、Python 工具、Mock Bridge 和一个 iPadOS Host App（不在本仓库）都已实现，经 TCP 和经 BLE 的配对都已在真机上走通。
+> 尚未在硬件上测过的部分见 `docs/FIRMWARE_ARCHITECTURE.md` §11。**
 
 配对让 Host 不必由人手输入 PSK：在 Bridge 的**配对窗口**开着的时候，Host 和 Bridge 在握手里做一次密钥交换，
 得到一个新的 PSK，双方各自保存。之后的连接仍然走普通的 `HELLO` / `AUTH`，与手动配置 PSK 没有任何区别。
@@ -297,10 +297,8 @@ Host 可以在连接之前知道窗口是否开着：mDNS 的 TXT 记录 `pair`�
 
 ### 4.6 会话加密（可选）
 
-> **状态：固件、Python 工具（客户端、Mock Bridge）和一个 iPadOS Host App（不在本仓库）都已实现。经 BLE 承载的加密会话已在真机上验证：
-> 参考固件的默认构建（只启用 BLE 承载）与一个 iPadOS Host App 之间建立过多个加密会话；配对后立即加密（同一条连接先配对、
-> 再用新 PSK 认证并加密）在一个加密代码相同的实验构建上验证过。
-> TCP 承载上的加密、错误路径（`DECRYPT_FAILED`、`ENCRYPTION_REQUIRED` 等）和固件侧「必须加密」的配置还没有在硬件上测过，见 `docs/FIRMWARE_ARCHITECTURE.md` §11。**
+> **状态：固件、Python 工具（客户端、Mock Bridge）和一个 iPadOS Host App（不在本仓库）都已实现，经 BLE 承载的加密会话已在真机上验证
+> （同一条连接先配对、再用新 PSK 认证并加密的情况在一个加密代码相同的实验构建上验证过）。尚未在硬件上测过的部分（TCP 承载上的加密、错误路径等）见 `docs/FIRMWARE_ARCHITECTURE.md` §11。**
 
 会话加密用握手里已经证明过的 PSK 保护握手之后的全部流量（机密性 + 完整性 + 顺序），在 TCP 和 BLE 两种承载上完全相同。
 它不增加握手消息，不改变帧头格式，也不改变任何消息体。
@@ -527,11 +525,10 @@ iPhone 只在解锁并停留在 **设置 > 蓝牙** 页面时可被发现。
 - 这里的 `BUSY` 都是暂时的，可以稍后重试（建议间隔 1 秒，与 §5.3 相同）。特别地：上一个 Host Session 结束时如果有扫描在进行，
   Bridge 需要一点时间停止它（通常几毫秒，最多约 5 秒），这期间新 Host 的 `INQUIRY_START` 和 `RFCOMM_CONNECT` 都会得到 `BUSY`，
   连入的 RFCOMM 也被拒绝。
-- 旧固件、或编译时没有扫描支持的固件，对 `INQUIRY_START` 回复 `UNSUPPORTED`。
+- 旧固件对这两个命令按 §2 的规则回复 `RESPONSE(UNSUPPORTED)`，编译时没有扫描支持的固件对 `INQUIRY_START` 回复 `UNSUPPORTED`；
+  Host 可以据此判断 Bridge 是否支持扫描。
 - 扫描不改变 Bridge 自身的可发现 / 可连接状态，也不涉及配对。
 - Host Session 结束、蓝牙控制器离开 `WORKING` 时，扫描自动取消。前一种情况下没有 Host 可以接收 `INQUIRY_COMPLETE`。
-- 这两个命令是在协议 v1 发布之后追加的。旧固件会按 §2 的规则回复 `RESPONSE(UNSUPPORTED)`，Host 可以据此判断
-  Bridge 是否支持扫描。
 
 ### 5.12 `PING`（`0x05`）与 `PONG`（`0x06`）
 
@@ -705,6 +702,10 @@ payload 是 [Status Body](#7-status-body)。它是握手后 Bridge 发出的第�
   Bridge 发出的 `DATA` 帧 payload 不超过 1024 字节。
 - Bridge 保证：一个会话的全部 `DATA` 位于它的 `RFCOMM_OPENED` 和 `RFCOMM_CLOSED` 之间，且字节不丢、不重、不乱序。
 
+说明（非规范）：Host 通常应在收到 `RFCOMM_OPENED` 之后才开始发送（例如 iAP2 的探测序列）；Bridge 不会在字节流开头插入或丢弃任何字节。
+一个上层包（iAP2 包最长可达 65535 字节）可能需要多个 `DATA` 帧才能传完，一个 `DATA` 帧也不等于一个上层包。
+收到 `RFCOMM_CLOSED`，或承载断开，该字节流即告结束。
+
 ### 8.2 Session ID 的作用
 
 RFCOMM 会话的关闭是异步的：Host 可能在 `RFCOMM_CLOSED` 到达之前又发出了几个 `DATA` 帧。
@@ -717,48 +718,48 @@ Session ID 让这种竞态无害：
 Session ID 从 1 开始，每建立一次 RFCOMM 会话加 1，`0xFFFF` 之后回绕到 1。Bridge 重启后重新从 1 开始，
 所以 Host 必须在每次 `BRIDGE_READY` 时重置自己记录的会话状态。
 
-### 8.3 Bridge → Host 方向（RFCOMM RX → TCP TX）
+### 8.3 Bridge → Host 方向（RFCOMM RX → Host 承载 TX）
 
 Bridge 有一个有界的发送缓冲区。它只在缓冲区有空间时才向手机发放 RFCOMM credit，所以当 Host 读得慢时：
 
 ```text
-Host 不读 → TCP 发送窗口满 → Bridge 缓冲区满 → Bridge 停止发放 RFCOMM credit → 手机端被阻塞
+Host 不读 → 承载的发送窗口满（TCP 窗口 / L2CAP credit 用完）→ Bridge 缓冲区满 → Bridge 停止发放 RFCOMM credit → 手机端被阻塞
 ```
 
-数据不会被丢弃。Host 只需要正常地持续读 socket。
+数据不会被丢弃。Host 只需要正常地持续读取。
 
-如果 Bridge 有待发送数据却连续 **10 秒**无法向 TCP 写入任何字节，它认为 Host 已失效，关闭 Host Session
+如果 Bridge 有待发送数据却连续 **10 秒**无法向 Host 连接写入任何字节，它认为 Host 已失效，关闭 Host Session
 （直接断开，不发送 `ERROR`）。**所以 Host 必须始终保持读取**，包括在自己的发送被阻塞的时候。
 
 事件和数据共用这个缓冲区，其中保留了一部分空间只给事件使用。极端情况下事件也放不下时，
 Bridge 以 `ERROR(SLOW_CONSUMER)` 关闭 Host Session——Host 重连后会从 `BRIDGE_READY` 拿到完整状态，不会漏掉状态变化。
 
-### 8.4 Host → Bridge 方向（TCP RX → RFCOMM TX）
+### 8.4 Host → Bridge 方向（Host 承载 RX → RFCOMM TX）
 
 Bridge 有一个有界的接收缓冲区，并且只在 RFCOMM 允许发送时才把数据交给蓝牙协议栈。当手机收得慢时：
 
 ```text
-手机不发 credit → Bridge 缓冲区满 → Bridge 停止读 TCP → TCP 接收窗口关闭 → Host 的 send 被阻塞
+手机不发 credit → Bridge 缓冲区满 → Bridge 停止从承载读取 → TCP 接收窗口关闭 / 不再发放 L2CAP credit → Host 的写入被阻塞
 ```
 
-**背压就是 TCP 本身的流控，没有额外的应用层 credit。** Host 的实现要求：
+**背压就是承载本身的流控（TCP 窗口或 L2CAP credit，§14.3），没有额外的应用层 credit。** Host 的实现要求：
 
-- 用 `NWConnection.send(content:completion:)` 时，**等上一次 send 的 completion 回调后再提交下一块数据**
-  （或限制自己在途的未完成 send 数量），不要无限制地把数据堆进 Network.framework。
-- 用阻塞 socket 时，`sendall` 会自然阻塞。**读取必须放在另一个线程里**：发送被阻塞期间如果没人读 socket，
+- **等上一次写入完成再提交下一块数据**（例如 `NWConnection.send` 的 completion 回调、`CBL2CAPChannel` 输出流的
+  `hasSpaceAvailable` 事件；或限制自己在途的未完成写入数量），不要无限制地把数据堆进本地的发送队列。
+- **发送被阻塞期间读取不得停止**（例如用阻塞 socket 时，读取放在另一个线程里）：发送被阻塞期间如果没人读，
   Bridge 发往 Host 的数据会堵住，并在 10 秒后触发 §8.3 的断开。
 
-**队头阻塞**：因为命令和数据共用一条流，当 Bridge 因为 RFCOMM 发不出去而停止读 TCP 时，
+**队头阻塞**：因为命令和数据共用一条流，当 Bridge 因为 RFCOMM 发不出去而停止从承载读取时，
 排在这些数据后面的命令（包括 `PING` 和 `RFCOMM_DISCONNECT`）也暂时到不了 Bridge。为了不让这种状态无限持续：
 
-- 如果 Bridge 因缓冲区已满而停止读 TCP，且 RFCOMM 连续 **10 秒**一个字节都发不出去，Bridge 主动关闭该 RFCOMM 会话
+- 如果 Bridge 因缓冲区已满而停止从承载读取，且 RFCOMM 连续 **10 秒**一个字节都发不出去，Bridge 主动关闭该 RFCOMM 会话
   （`RFCOMM_CLOSED(reason = TX_STALL)`），丢弃缓冲的数据并恢复读取；之后到达的旧会话 `DATA` 因 Session ID 不匹配被丢弃。
   这个超时特意小于空闲超时（§9.2）。
 - 在这种停读状态下，Bridge 不会因为收不到帧而触发空闲超时；恢复读取时空闲计时重新开始。
 - Host 侧同理：**有发送尚未完成时，Host 不得做 §9.2 的存活判定**（它的 `PING` 根本没有到达 Bridge）。
-- Host 想立即脱身，可以**强制中止** TCP 连接（发送 RST：`NWConnection.forceCancel()`，或 `SO_LINGER` 设为 0 后关闭）——
-  Bridge 会随之关闭 RFCOMM 会话（§9）。普通的优雅关闭在这种状态下不会被立即察觉：FIN 排在 Bridge 尚未读取的数据后面，
-  Bridge 要等恢复读取（最迟在 `TX_STALL` 触发时）才能看到它。
+- Host 想立即脱身，可以**强制中止**连接——TCP 上发送 RST（`NWConnection.forceCancel()`，或 `SO_LINGER` 设为 0 后关闭），
+  BLE 上关闭通道或断开 LE 连接（§14.4）——Bridge 会随之关闭 RFCOMM 会话（§9）。TCP 上普通的优雅关闭在这种状态下不会被立即察觉：
+  FIN 排在 Bridge 尚未读取的数据后面，Bridge 要等恢复读取（最迟在 `TX_STALL` 触发时）才能看到它。
 
 iAP2 自身有链路层窗口，正常情况下不会把数据量推到触发这条路径的程度。
 
@@ -772,10 +773,10 @@ iAP2 自身有链路层窗口，正常情况下不会把数据量推到触发这
 
 | 状态 | 进入条件 | 说明 |
 |---|---|---|
-| `CONNECTED` | TCP 建立 | 等待 `HELLO` |
+| `CONNECTED` | 承载连接建立（TCP 连接建立；BLE：通道打开，§14.4） | 等待 `HELLO` |
 | `AUTHENTICATING` | 收到合法 `HELLO` 并回复 `HELLO_ACK` | 等待 `AUTH` |
 | `READY` | 认证通过，已发出 `AUTH_OK` 和 `BRIDGE_READY` | 正常工作 |
-| `CLOSED` | TCP 关闭 / 致命错误 / 超时 / 被取代 | |
+| `CLOSED` | 承载连接关闭 / 致命错误 / 超时 / 被取代 | |
 
 ### 9.2 心跳与超时
 
@@ -785,7 +786,7 @@ iAP2 自身有链路层窗口，正常情况下不会把数据量推到触发这
 - Host 用 `PONG` 检测 Bridge 是否存活：建议连续 `idle_timeout_s` 秒没有收到任何帧就判定连接失效并重连。
   **例外**：Host 自己有发送尚未完成（被背压阻塞）期间暂停这项判定，见 §8.4。
 - `idle_timeout_s = 0` 表示 Bridge 不做空闲超时：Host 不需要发心跳，也不要套用上面的存活判定。
-- 另外建议 Host 启用 TCP keepalive / `NWProtocolTCP.Options.enableKeepalive`，但不要只依赖它。
+- 使用 TCP 承载时另外建议 Host 启用 TCP keepalive / `NWProtocolTCP.Options.enableKeepalive`，但不要只依赖它。
 
 ### 9.3 各种断开的处理策略
 
@@ -793,11 +794,11 @@ iAP2 自身有链路层窗口，正常情况下不会把数据量推到触发这
 |---|---|
 | **没有 READY 的 Host Session 时有 RFCOMM 连入** | **拒绝**该 RFCOMM 连接（ACL 链路和配对不受影响）。握手中的连接不算 Host。没有 Host 就没人处理上层协议，拒绝比挂起更清晰；Host 就绪后可以等手机重试，或用 `RFCOMM_CONNECT` 主动连出 |
 | **Host Session 结束（任何原因）** | **关闭当前 RFCOMM 会话**并取消进行中的主动连接，清空两个方向的缓冲。上层协议状态在 Host 里，Host 没了这条 RFCOMM 就没有意义。ACL 链路保持，配对模式和 `HOST_CONFIRMS` 设置保持 |
-| **RFCOMM 会话结束** | **TCP 会话保留**。发送 `RFCOMM_CLOSED`，丢弃尚未发往 RFCOMM 的 Host 数据。已收到的 RFCOMM 数据会在 `RFCOMM_CLOSED` 之前全部送达 Host |
+| **RFCOMM 会话结束** | **Host Session 保留**。发送 `RFCOMM_CLOSED`，丢弃尚未发往 RFCOMM 的 Host 数据。已收到的 RFCOMM 数据会在 `RFCOMM_CLOSED` 之前全部送达 Host |
 | **ACL 链路断开** | 先 `RFCOMM_CLOSED`（如果有会话），再 `ACL_DISCONNECTED`。`reason` 为 `ACL_LOST`；如果断开是 Host 用 `BT_DISCONNECT` / `RFCOMM_DISCONNECT` 要求的，则为 `HOST_REQUEST` |
 | **扫描（§5.11）进行期间有 RFCOMM 连入** | 拒绝该 RFCOMM 连接（ACL 链路和配对不受影响） |
 | **已有 RFCOMM 会话或主动连接正在进行时又有连入** | 拒绝新的连入。第一阶段只支持一个活动 RFCOMM 会话 |
-| **Host 半关闭 TCP**（发送 FIN 但仍在读） | Bridge 停止读取，但在一小段时间内（默认最多 1 秒）仍把它当作 Host Session：等它已发出的命令都得到 `RESPONSE`、排队的帧都发完，然后关闭。之后按「Host Session 结束」处理 |
+| **Host 半关闭 TCP**（仅 TCP 承载：发送 FIN 但仍在读；BLE 上没有半关闭，§14.4） | Bridge 停止读取，但在一小段时间内（默认最多 1 秒）仍把它当作 Host Session：等它已发出的命令都得到 `RESPONSE`、排队的帧都发完，然后关闭。之后按「Host Session 结束」处理 |
 | **Wi-Fi 断开**（仅 TCP 承载） | Host Session 随 TCP 断开而结束（同上）；Bridge 自动重连 Wi-Fi 并继续监听，不需要重启 |
 | **新 Host 通过认证** | 取代旧会话（§4.4），旧会话按「Host Session 结束」处理，然后新会话收到 `BRIDGE_READY` |
 
@@ -1088,43 +1089,9 @@ mac_bridge     = 3609a7ce5f067b2e56690dcfeee9314af17a254a62c2e30baded709020ec840
 
 ## 12. Swift 实现提示
 
-```swift
-// 帧头：8 字节，大端
-struct FrameHeader {
-    static let size = 8
-    var type: UInt8
-    var id: UInt16
-    var length: UInt16
-
-    init?(_ d: Data) {            // d.count == 8
-        guard d[d.startIndex] == 0x45, d[d.startIndex + 1] == 0x42 else { return nil }  // BAD_MAGIC
-        type   = d[d.startIndex + 2]
-        id     = UInt16(d[d.startIndex + 4]) << 8 | UInt16(d[d.startIndex + 5])
-        length = UInt16(d[d.startIndex + 6]) << 8 | UInt16(d[d.startIndex + 7])
-        guard length <= 4096 else { return nil }                                        // FRAME_TOO_LARGE
-    }
-}
-
-// 认证码
-import CryptoKit
-func mac(psk: Data, label: String, clientNonce: Data, serverNonce: Data) -> Data {
-    var msg = Data(label.utf8); msg.append(clientNonce); msg.append(serverNonce)
-    return Data(HMAC<SHA256>.authenticationCode(for: msg, using: SymmetricKey(data: psk)))
-}
-```
-
-- 会话加密（§4.6）：密钥用 `HKDF<SHA256>.deriveKey(inputKeyMaterial:salt:info:outputByteCount: 32)`；每帧用
-  `ChaChaPoly.seal(payload, using: key, nonce: nonce, authenticating: header)`，线上发送 `.ciphertext + .tag`
-  （不要用 `.combined`，它把 nonce 放在最前面）；`header` 是 length 已改成「明文长度 + 16」的 8 字节帧头。
-- 读循环：先 `receive(minimumIncompleteLength: 8, maximumLength: 8)` 取头，再按 `length` 取 payload
-  （`length = 0` 时跳过）；或者自己维护一个累积缓冲区按头部切帧。两种方式都必须处理半包。
-- 写：串行化所有 send，等上一个 completion 再发下一个（§8.4）。
-- 一个 iAP2 包可能长达 65535 字节，而 `DATA` 的 payload 上限是 4096（加密会话里是 4080，§4.6）：超过上限时由 Host 切成多个连续的
-  `DATA` 帧发送。因为 `DATA` 只是字节流的切片，接收方看到的结果与一次性发送完全相同。
-- 上层应在收到 `RFCOMM_OPENED` 之后再开始发送（例如 iAP2 的检测序列）；会话建立之前发出的 `DATA` 没有合法的
-  Session ID，会被丢弃。Bridge 不会在流的开头插入或丢弃任何字节。
-- 把 `ESP32Transport` 对上层暴露成一个面向 RFCOMM 会话的字节流：`RFCOMM_OPENED` → 流打开，
-  `DATA` → 收到字节，`RFCOMM_CLOSED` 或 TCP 断开 → 流关闭。
+会话加密（§4.6）用 CryptoKit 实现时：密钥用 `HKDF<SHA256>.deriveKey(inputKeyMaterial:salt:info:outputByteCount: 32)`；每帧用
+`ChaChaPoly.seal(payload, using: key, nonce: nonce, authenticating: header)`，线上发送 `.ciphertext + .tag`
+（不要用 `.combined`，它把 nonce 放在最前面）；`header` 是 length 已改成「明文长度 + 16」的 8 字节帧头。
 
 ## 13. Mock Bridge
 
@@ -1133,11 +1100,11 @@ func mac(psk: Data, label: String, clientNonce: Data, serverNonce: Data) -> Data
 
 ## 14. BLE 承载（参考固件的产品承载）
 
-> **状态：固件已实现（编译选项 `BRIDGE_BLE_ENABLE`，默认开启，是参考固件对 Host 的产品承载）。已在真机上与一个 iPadOS Host App（不在本仓库）端到端走通：
-> 发现、读特征、通道、握手、命令、iAP2 引导期间的数据，以及随后的 CarPlay 建立。大流量下的流控和长时间运行还没有数据，见 `docs/FIRMWARE_ARCHITECTURE.md` §11。**
+> **状态：固件已实现（编译选项 `BRIDGE_BLE_ENABLE`，默认开启）。已在真机上与一个 iPadOS Host App（不在本仓库）端到端走通：
+> 发现、读特征、通道、握手、命令、iAP2 引导期间的数据，以及随后的 CarPlay 建立。尚未验证的部分（大流量下的流控、长时间运行等）见 `docs/FIRMWARE_ARCHITECTURE.md` §11。**
 > 仍然没有依据的：iOS 的后台限制、三种无线在满负荷下的共存表现。
 
-Bridge 通过 Bluetooth LE 承载 Bridge Protocol 字节流，ESP32 不必接入 Wi-Fi，也不需要单独配网。TCP 承载只是开发 / 测试用的可选项（参考固件默认关闭）。
+Bridge 通过 Bluetooth LE 承载 Bridge Protocol 字节流，ESP32 不必接入 Wi-Fi，也不需要单独配网。
 **帧格式、握手、认证、命令、事件、`DATA`、心跳和超时与 TCP 上完全相同**，本节只规定怎样建立和关闭这条字节流。
 手机与 Host 之间的 CarPlay 音视频仍然走它们自己的 Wi-Fi，与本节无关。
 
@@ -1173,16 +1140,12 @@ Host 必须忽略自己不认识的尾部字节，并且**必须从这里读取 
   iOS 上是 `CBPeripheral.openL2CAPChannel`，得到 `CBL2CAPChannel` 的一对流）。**不需要配对和加密**；
   Bridge 不支持 LE 配对，收到配对请求会拒绝。访问控制完全靠 §4 的握手。
 - 通道打开后，两个方向各是一条可靠、有序的字节流，Host 在上面按 §4 发 `HELLO`，之后与 TCP 完全一样。
-  **L2CAP SDU 的边界没有任何含义**：一帧可以跨多个 SDU，一个 SDU 可以含多帧，与 §2 对 TCP 的规定相同。
+  **L2CAP SDU 的边界没有任何含义**：一帧可以跨多个 SDU，一个 SDU 可以含多帧，与 §2 的规定相同。
 - 参考固件声明的 MPS 是 247 字节、MTU 是 492 字节。只要每个 K-frame 不超过 MPS（这是 L2CAP 本身的规则），Host 怎样把 SDU 切成 K-frame 都可以：
   参考固件统计实际收到的 K-frame 来核算 credit，并按字节精确预留接收空间。接收缓冲不小于 MTU + MPS − 1 = 738 字节（固件强制）时，任何分段方式都不会让数据流停住。
-  任意分段由宿主测试覆盖；真机上验证了一台 iPad 的分段（参考固件 ↔ 一个 iPadOS Host App，同一条通道上连续 7 次 iAP2 引导）。
   实测（一台 iPad，Bridge 声明 MPS 247）：492 字节的 SDU 被分成 243 + 243 + 8 三个 K-frame，即 K-frame 载荷最多 243 字节；其他设备 / 系统版本没测。
-  早期固件按「每个 SDU 用最少的 K-frame」估算，遇到这种分段每个满 SDU 漏掉 1 个 credit；用这台 iPad 作 Host 时，同一条通道上第 5 次 iAP2 引导就会停住，15 秒后以 `IDLE_TIMEOUT` 结束。
-  Host 如果要兼容这类旧固件，只能每隔几次引导重开一次通道。
-- 流量控制由 L2CAP 的 credit 完成。Bridge 来不及处理时不再发放 credit，Host 的写入会停住（等价于 TCP 的背压，
-  §8.4 的规则照常适用，其中「强制关闭 TCP 连接」在 BLE 上对应关闭通道或断开 LE 连接）；Host 不读时 Bridge 的发送停住，
-  §8.3 的写停滞超时照常适用。
+- 流量控制由 L2CAP 的 credit 完成。Bridge 来不及处理时不再发放 credit，Host 的写入会停住，§8.4 的规则照常适用；
+  Host 不读时 Bridge 的发送停住，§8.3 的写停滞超时照常适用。
 - 每个 Bridge 同一时刻只开放一条通道。
 
 ### 14.4 超时与关闭
@@ -1200,7 +1163,7 @@ Host 必须忽略自己不认识的尾部字节，并且**必须从这里读取 
 BLE 承载的攻击面比 TCP 大，因为射频范围内的任何设备都能参与：
 
 - **L2CAP 通道本身不加密。** 没有启用会话加密（§4.6）时，握手之后的全部流量（包括 iAP2 引导阶段的内容）可以被附近的设备嗅探，
-  与 §4 对 TCP 的说明相同，只是窃听者不需要先进入局域网。**BLE 承载上 Host 应当要求会话加密。**
+  与 §4.3 的说明相同，只是窃听者不需要先进入局域网。**BLE 承载上 Host 应当要求会话加密。**
 - **任何设备都可以广播 Bridge 服务 UUID 并伪造特征值**（包括 `local_addr`）。Host 连上伪造的 Bridge 后会发出 `HELLO`
   和针对对方自选 `server_nonce` 的 `mac_host`，对方可以据此对 PSK 做离线猜测。因此：
   - 使用 BLE 承载时 **PSK 必须是高熵的**（固件自动生成的 128 位令牌满足要求；不要用人能记住的口令）。
