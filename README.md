@@ -9,10 +9,10 @@ Companion ESP32 firmware for [ESPCarKit](https://github.com/CHAOS-mnt/ESPCarKit)
 ```text
   iPhone  <--- Bluetooth Classic (RFCOMM) --->  ESP32  <--- BLE (L2CAP) --->  ESPCarKit (iPad)
      \                                                                              /
-      '----------------- Wi-Fi direct: CarPlay audio / video (not via ESP32) ------'
+      '--------------------- Wi-Fi: CarPlay audio / video (not via ESP32) ---------'
 ```
 
-Wireless CarPlay starts with a Bluetooth Classic handshake to the iPhone. The ESP32 runs BTstack to connect to the iPhone's iAP2 RFCOMM service and relays the raw byte stream over BLE (LE L2CAP) to [ESPCarKit](https://github.com/CHAOS-mnt/ESPCarKit) on the iPad. Once connected, CarPlay audio and video stream directly between the iPhone and iPad over Wi-Fi.
+Wireless CarPlay starts with a Bluetooth Classic handshake to the iPhone. The ESP32 runs BTstack to connect to the iPhone's iAP2 RFCOMM service and relays the raw byte stream over BLE (LE L2CAP) to [ESPCarKit](https://github.com/CHAOS-mnt/ESPCarKit) on the iPad. Once connected, CarPlay audio and video go over Wi-Fi between the iPhone and the iPad and never pass through the ESP32.
 
 BLE is the default transport to the Host. For desktop debugging, you can enable Wi-Fi/TCP via `BRIDGE_TCP_ENABLE` in `menuconfig`.
 

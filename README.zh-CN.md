@@ -9,10 +9,10 @@
 ```text
   iPhone  <--- 经典蓝牙 (RFCOMM) --->  ESP32  <--- BLE (L2CAP) --->  ESPCarKit (iPad)
      \                                                                      /
-      '-------------- Wi-Fi 直连：CarPlay 音视频（不经过 ESP32）-------------'
+      '----------------- Wi-Fi：CarPlay 音视频（不经过 ESP32）---------------'
 ```
 
-无线 CarPlay 建立连接时需要先通过经典蓝牙与 iPhone 握手。ESP32 运行 BTstack 连上 iPhone 的 iAP2 RFCOMM 服务，再把原始字节流通过 BLE（LE L2CAP）转发给 iPad 上的 [ESPCarKit](https://github.com/CHAOS-mnt/ESPCarKit)。握手完成后，CarPlay 音视频走 iPhone 和 iPad 之间的 Wi-Fi 直连，不经过 ESP32。
+无线 CarPlay 建立连接时需要先通过经典蓝牙与 iPhone 握手。ESP32 运行 BTstack 连上 iPhone 的 iAP2 RFCOMM 服务，再把原始字节流通过 BLE（LE L2CAP）转发给 iPad 上的 [ESPCarKit](https://github.com/CHAOS-mnt/ESPCarKit)。握手完成后，CarPlay 音视频经 Wi-Fi 在 iPhone 和 iPad 之间传输，不经过 ESP32。
 
 默认通过 BLE 连接 Host；调试时也可以在 `menuconfig` 里开启 `BRIDGE_TCP_ENABLE` 改走 Wi-Fi/TCP。
 
